@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hmac
+import re
 import sys
 import time
 from http import HTTPStatus
@@ -10,7 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import ProxyConfig
-from .prompt_parser import parse_chat_completion_request
+from .prompt_parser import ParsedPrompt, _clean_agent_name, _clean_platform_name, parse_chat_completion_request
 from .responses import (
     build_chat_completion_stream_events,
     build_generic_chat_completion,
@@ -21,6 +22,15 @@ from .store import ProxyStore
 from .upstream import forward_debug_request
 
 
+_CHAT_COMPLETIONS_ROUTE = re.compile(r"^/(?P<platform>[A-Za-z0-9_.:-]+)/(?P<agent>[A-Za-z0-9_.:-]+)/v1/chat/completions$")
+_MODELS_ROUTE = re.compile(r"^/(?P<platform>[A-Za-z0-9_.:-]+)/(?P<agent>[A-Za-z0-9_.:-]+)/v1/models$")
+_HEALTH_PATH = "/healthz"
+
+
+class RequestTooLargeError(ValueError):
+    pass
+
+
 def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
     class AlphaProxyHandler(BaseHTTPRequestHandler):
         server_version = "AlphaBacktestLabProxy/1.0"
@@ -28,17 +38,26 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
         def do_GET(self) -> None:
             self._start_request_audit()
             request_path = _request_path(self.path)
-            if not self._authorized():
-                self._send_json(
-                    {"error": "invalid local proxy api key"},
-                    status=HTTPStatus.UNAUTHORIZED,
-                    error="invalid local proxy api key",
-                )
-                return
-            if request_path.rstrip("/") == "/healthz":
+            if request_path == _HEALTH_PATH:
+                if not self._authorized():
+                    self._send_json(
+                        {"error": "invalid local proxy api key"},
+                        status=HTTPStatus.UNAUTHORIZED,
+                        error="invalid local proxy api key",
+                    )
+                    return
                 self._send_json({"ok": True})
                 return
-            if _is_models_path(request_path):
+            models_route = _match_models_path(request_path)
+            if models_route is not None:
+                if not self._authorized():
+                    self._send_json(
+                        {"error": "invalid local proxy api key"},
+                        status=HTTPStatus.UNAUTHORIZED,
+                        error="invalid local proxy api key",
+                    )
+                    return
+                self._route_context_for_audit = models_route
                 model_ids = [cfg.upstream_model] if cfg.upstream_model else ["deepseek-v4-flash", "deepseek-v4-pro", "gpt-5.5"]
                 self._send_json(
                     {
@@ -51,13 +70,14 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                     }
                 )
                 return
-            self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND, error="not found")
+            self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
 
         def do_POST(self) -> None:
             self._start_request_audit()
             request_path = _request_path(self.path)
-            if not _is_chat_completion_path(request_path):
-                self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND, error="not found")
+            chat_route = _match_chat_completion_path(request_path)
+            if chat_route is None:
+                self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
                 return
             if not self._authorized():
                 self._send_json(
@@ -69,18 +89,22 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
 
             try:
                 body = self._read_json_body()
+            except RequestTooLargeError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE, error=str(exc))
+                return
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST, error=str(exc))
                 return
             self._request_body_for_audit = body
 
             started = time.monotonic()
-            platform_hint, agent_hint = _extract_route_context(self.path, self.headers)
+            route_platform, route_agent = chat_route
             parsed = parse_chat_completion_request(
                 body,
-                agent_hint=agent_hint,
-                platform_hint=platform_hint,
+                agent_hint=route_agent,
+                platform_hint=route_platform,
             )
+            _apply_route_identity(parsed, platform_name=route_platform, agent_name=route_agent)
             self._parsed_for_audit = parsed
             response_payload: Any
             status_code = HTTPStatus.OK
@@ -155,6 +179,10 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                 length = int(self.headers.get("content-length") or "0")
             except ValueError as exc:
                 raise ValueError("invalid content-length") from exc
+            if length < 0:
+                raise ValueError("invalid content-length")
+            if length > cfg.max_body_bytes:
+                raise RequestTooLargeError("request body too large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -168,6 +196,7 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             self._request_started_at = time.monotonic()
             self._request_body_for_audit = None
             self._parsed_for_audit = None
+            self._route_context_for_audit = None
 
         def _send_json(
             self,
@@ -208,6 +237,8 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             error: str | None,
         ) -> None:
             try:
+                if int(status) == HTTPStatus.FORBIDDEN:
+                    return
                 started = getattr(self, "_request_started_at", time.monotonic())
                 latency_ms = int((time.monotonic() - started) * 1000)
                 request_path = _request_path(self.path)
@@ -218,7 +249,11 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                     agent_name = parsed.agent_name
                     requested_model = parsed.requested_model
                 else:
-                    platform_name, agent_name = _extract_route_context(self.path, self.headers)
+                    route_context = getattr(self, "_route_context_for_audit", None)
+                    if route_context is not None:
+                        platform_name, agent_name = route_context
+                    else:
+                        platform_name, agent_name = _extract_route_context(self.path, self.headers)
                     requested_model = _extract_requested_model(request_body)
                 store = ProxyStore(cfg.db_path)
                 try:
@@ -249,16 +284,37 @@ def _request_path(raw_path: str) -> str:
     return urlsplit(raw_path).path or "/"
 
 
-def _is_chat_completion_path(path: str) -> bool:
-    normalized = path.rstrip("/")
-    return normalized in {"/v1/chat/completions", "/chat/completions"} or normalized.endswith(
-        ("/v1/chat/completions", "/chat/completions")
-    )
+def _match_chat_completion_path(path: str) -> tuple[str, str] | None:
+    match = _CHAT_COMPLETIONS_ROUTE.fullmatch(path)
+    if not match:
+        return None
+    platform_name = _clean_platform_name(match.group("platform"))
+    agent_name = _clean_agent_name(match.group("agent"))
+    if not platform_name or not agent_name:
+        return None
+    return platform_name, agent_name
+
+
+def _match_models_path(path: str) -> tuple[str, str] | None:
+    match = _MODELS_ROUTE.fullmatch(path)
+    if not match:
+        return None
+    platform_name = _clean_platform_name(match.group("platform"))
+    agent_name = _clean_agent_name(match.group("agent"))
+    if not platform_name or not agent_name:
+        return None
+    return platform_name, agent_name
 
 
 def _is_models_path(path: str) -> bool:
-    normalized = path.rstrip("/")
-    return normalized in {"/v1/models", "/models"} or normalized.endswith(("/v1/models", "/models"))
+    return _match_models_path(path) is not None
+
+
+def _apply_route_identity(parsed: ParsedPrompt, *, platform_name: str, agent_name: str) -> None:
+    parsed.platform_name = platform_name
+    parsed.agent_name = agent_name
+    parsed.snapshot["platform_name"] = platform_name
+    parsed.snapshot["agent_name"] = agent_name
 
 
 def _debug_fallback_error(response_payload: Any, request_body: dict[str, Any]) -> str | None:
@@ -307,7 +363,7 @@ def _extract_requested_model(request_body: Any) -> str | None:
 
 def _audit_response_kind(path: str, response_payload: Any) -> str:
     normalized = path.rstrip("/")
-    if normalized == "/healthz":
+    if normalized == _HEALTH_PATH:
         return "health"
     if _is_models_path(path):
         return "models"

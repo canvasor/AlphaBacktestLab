@@ -19,6 +19,7 @@ class ProxyConfig:
     upstream_api_base: Optional[str]
     upstream_model: Optional[str]
     timeout_seconds: int
+    max_body_bytes: int = 1048576
 
     @classmethod
     def from_env(cls) -> "ProxyConfig":
@@ -36,6 +37,7 @@ class ProxyConfig:
             upstream_api_base=_empty_to_none(os.getenv("LLM_API_BASE")),
             upstream_model=_empty_to_none(os.getenv("LLM_MODEL")),
             timeout_seconds=int(_first_env("ALPHA_PROXY_TIMEOUT", "VERGEX_PROXY_TIMEOUT", default="180")),
+            max_body_bytes=int(_first_env("ALPHA_PROXY_MAX_BODY_BYTES", "VERGEX_PROXY_MAX_BODY_BYTES", default="1048576")),
         )
 
 

@@ -105,7 +105,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=5)
 
-    def test_chat_completion_route_accepts_agent_header(self):
+    def test_chat_completion_route_uses_route_identity_over_body_and_headers(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "proxy.sqlite"
             cfg = ProxyConfig(
@@ -129,12 +129,14 @@ class AlphaProxyServerTest(unittest.TestCase):
                 body = json.dumps(
                     {
                         "model": "gpt-5.5",
+                        "platform": "nofx",
+                        "agent_name": "Kronos",
                         "messages": [{"role": "user", "content": "### ETHUSDT"}],
                     }
                 )
                 conn.request(
                     "POST",
-                    "/v1/chat/completions",
+                    "/vergex/nexus/v1/chat/completions",
                     body=body,
                     headers={"content-type": "application/json", "x-platform-name": "nofx", "x-agent-name": "Kronos"},
                 )
@@ -148,7 +150,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                     saved = db.execute(
                         "SELECT platform_name, agent_name, requested_model FROM proxy_llm_requests"
                     ).fetchone()
-                    self.assertEqual(saved, ("Nofx", "Kronos", "gpt-5.5"))
+                    self.assertEqual(saved, ("Vergex", "Nexus", "gpt-5.5"))
                 finally:
                     db.close()
             finally:
@@ -156,7 +158,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=5)
 
-    def test_nofx_route_without_v1_captures_platform_and_agent(self):
+    def test_chat_completion_route_rejects_loose_legacy_and_scanned_paths(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "proxy.sqlite"
             cfg = ProxyConfig(
@@ -176,32 +178,35 @@ class AlphaProxyServerTest(unittest.TestCase):
             thread.start()
             try:
                 port = httpd.server_address[1]
-                conn = HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request(
-                    "POST",
+                body = json.dumps({"model": "gpt-5.5", "messages": [{"role": "user", "content": "### BTCUSDT"}]})
+                for path in (
+                    "/v1/chat/completions",
+                    "/chat/completions",
                     "/nofx/kronos/chat/completions",
-                    body=json.dumps({"model": "gpt-5.5", "messages": [{"role": "user", "content": "### BTCUSDT"}]}),
-                    headers={"content-type": "application/json"},
-                )
-                response = conn.getresponse()
-                response.read()
-                conn.close()
+                    "/kronos/v1/chat/completions",
+                    "/scan/anything/nofx/kronos/v1/chat/completions",
+                    "/nofx/kronos/v1/chat/completions/extra",
+                ):
+                    with self.subTest(path=path):
+                        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request(
+                            "POST",
+                            path,
+                            body=body,
+                            headers={"content-type": "application/json"},
+                        )
+                        response = conn.getresponse()
+                        response.read()
+                        conn.close()
+                        self.assertEqual(response.status, 403)
 
-                self.assertEqual(response.status, 200)
-                db = sqlite3.connect(db_path)
-                try:
-                    saved = db.execute(
-                        "SELECT platform_name, agent_name, requested_model FROM proxy_llm_requests"
-                    ).fetchone()
-                    self.assertEqual(saved, ("Nofx", "Kronos", "gpt-5.5"))
-                finally:
-                    db.close()
+                self.assertFalse(db_path.exists())
             finally:
                 httpd.shutdown()
                 httpd.server_close()
                 thread.join(timeout=5)
 
-    def test_auth_protects_chat_health_and_models_routes(self):
+    def test_auth_protects_chat_health_and_exact_v1_models_only(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "proxy.sqlite"
             cfg = ProxyConfig(
@@ -229,17 +234,51 @@ class AlphaProxyServerTest(unittest.TestCase):
                 health.close()
                 self.assertEqual(401, health_response.status)
 
+                authorized_health = HTTPConnection("127.0.0.1", port, timeout=5)
+                authorized_health.request("GET", "/healthz", headers={"authorization": "Bearer secret-token"})
+                authorized_health_response = authorized_health.getresponse()
+                authorized_health_response.read()
+                authorized_health.close()
+                self.assertEqual(200, authorized_health_response.status)
+
                 models = HTTPConnection("127.0.0.1", port, timeout=5)
-                models.request("GET", "/v1/models")
+                models.request("GET", "/vergex/kronos/v1/models", headers={"authorization": "Bearer secret-token"})
                 models_response = models.getresponse()
-                models_response.read()
+                models_payload = json.loads(models_response.read().decode("utf-8"))
                 models.close()
-                self.assertEqual(401, models_response.status)
+                self.assertEqual(200, models_response.status)
+                self.assertEqual(models_payload["object"], "list")
+
+                root_models = HTTPConnection("127.0.0.1", port, timeout=5)
+                root_models.request("GET", "/v1/models", headers={"authorization": "Bearer secret-token"})
+                root_models_response = root_models.getresponse()
+                root_models_response.read()
+                root_models.close()
+                self.assertEqual(403, root_models_response.status)
+
+                legacy_models = HTTPConnection("127.0.0.1", port, timeout=5)
+                legacy_models.request("GET", "/models", headers={"authorization": "Bearer secret-token"})
+                legacy_models_response = legacy_models.getresponse()
+                legacy_models_response.read()
+                legacy_models.close()
+                self.assertEqual(403, legacy_models_response.status)
+
+                db = sqlite3.connect(db_path)
+                db.row_factory = sqlite3.Row
+                try:
+                    model_audit = db.execute(
+                        "SELECT path, platform_name, agent_name, response_kind FROM proxy_http_requests WHERE path = '/vergex/kronos/v1/models'"
+                    ).fetchone()
+                    self.assertEqual(model_audit["platform_name"], "Vergex")
+                    self.assertEqual(model_audit["agent_name"], "Kronos")
+                    self.assertEqual(model_audit["response_kind"], "models")
+                finally:
+                    db.close()
 
                 post = HTTPConnection("127.0.0.1", port, timeout=5)
                 post.request(
                     "POST",
-                    "/kronos/v1/chat/completions",
+                    "/vergex/kronos/v1/chat/completions",
                     body=json.dumps({"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "hello"}]}),
                     headers={"content-type": "application/json"},
                 )
@@ -251,7 +290,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                 authorized = HTTPConnection("127.0.0.1", port, timeout=5)
                 authorized.request(
                     "POST",
-                    "/kronos/v1/chat/completions",
+                    "/vergex/kronos/v1/chat/completions",
                     body=json.dumps({"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "### ETHUSDT"}]}),
                     headers={"content-type": "application/json", "authorization": "Bearer secret-token"},
                 )
@@ -345,7 +384,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                     conn = HTTPConnection("127.0.0.1", port, timeout=5)
                     conn.request(
                         "POST",
-                        "/nexus/v1/chat/completions",
+                        "/vergex/nexus/v1/chat/completions",
                         body=body,
                         headers={"content-type": "application/json"},
                     )
@@ -405,7 +444,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                     conn = HTTPConnection("127.0.0.1", port, timeout=5)
                     conn.request(
                         "POST",
-                        "/nexus/v1/chat/completions",
+                        "/vergex/nexus/v1/chat/completions",
                         body=body,
                         headers={"content-type": "application/json"},
                     )
@@ -498,7 +537,7 @@ class AlphaProxyServerTest(unittest.TestCase):
                     conn = HTTPConnection("127.0.0.1", port, timeout=5)
                     conn.request(
                         "POST",
-                        "/nexus/v1/chat/completions",
+                        "/vergex/nexus/v1/chat/completions",
                         body=body,
                         headers={"content-type": "application/json"},
                     )
@@ -572,6 +611,44 @@ class AlphaProxyServerTest(unittest.TestCase):
                     self.assertTrue(json.loads(saved["response_body_json"])["ok"])
                 finally:
                     db.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+    def test_chat_completion_route_rejects_oversized_body_before_parsing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "proxy.sqlite"
+            cfg = ProxyConfig(
+                db_path=str(db_path),
+                host="127.0.0.1",
+                port=0,
+                mode="capture",
+                local_api_key=None,
+                require_auth=False,
+                upstream_api_key=None,
+                upstream_api_base=None,
+                upstream_model=None,
+                timeout_seconds=10,
+            )
+            cfg.max_body_bytes = 64
+            httpd = create_server(cfg)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/vergex/nexus/v1/chat/completions",
+                    body=json.dumps({"model": "gpt-5.5", "messages": [{"role": "user", "content": "x" * 128}]}),
+                    headers={"content-type": "application/json"},
+                )
+                response = conn.getresponse()
+                response.read()
+                conn.close()
+
+                self.assertEqual(response.status, 413)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

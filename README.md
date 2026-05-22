@@ -35,29 +35,24 @@ Use the path shape to identify platform and Agent:
 
 - Vergex Nexus API base: `https://api.mrtluh.cn/vergex/nexus/v1`
 - Vergex chat endpoint: `https://api.mrtluh.cn/vergex/nexus/v1/chat/completions`
-- nofx Kronos API base: `https://api.mrtluh.cn/nofx/kronos`
-- nofx chat endpoint: `https://api.mrtluh.cn/nofx/kronos/chat/completions`
+- nofx Kronos API base: `https://api.mrtluh.cn/nofx/kronos/v1`
+- nofx chat endpoint: `https://api.mrtluh.cn/nofx/kronos/v1/chat/completions`
 
 Lowercase route values are supported. They are canonicalized in storage, for example `vergex` becomes `Vergex` and `nexus` becomes `Nexus`.
 
-Accepted chat paths:
+Accepted chat path:
 
-- `/v1/chat/completions`
-- `/chat/completions`
 - `/{platform}/{agent}/v1/chat/completions`
-- `/{platform}/{agent}/chat/completions`
-- Legacy Vergex-compatible `/{agent}/v1/chat/completions`
 
-Accepted model paths:
+Accepted model path:
 
-- `/v1/models`
-- `/models`
 - `/{platform}/{agent}/v1/models`
-- `/{platform}/{agent}/models`
 
 Health check:
 
 - `/healthz` returns `{"ok": true}` after auth validation.
+
+Any other route returns `403 Forbidden` before request parsing.
 
 ## Auth
 
@@ -69,6 +64,8 @@ Accepted auth headers:
 - `X-Api-Key: <ALPHA_PROXY_API_KEY>`
 
 Legacy `VERGEX_PROXY_*` environment variables are still accepted as fallbacks so existing launch scripts do not break immediately.
+
+Public deployments can further reduce scan noise by setting `ALPHA_PROXY_MAX_BODY_BYTES` to a conservative limit; the default is `1048576` bytes.
 
 ## Run
 

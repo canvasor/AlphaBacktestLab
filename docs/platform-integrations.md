@@ -2,11 +2,10 @@
 
 ## Route Contract
 
-The proxy identifies traffic by URL route. Preferred format:
+The proxy identifies traffic by one exact chat route shape:
 
 ```text
 /{platform}/{agent}/v1/chat/completions
-/{platform}/{agent}/chat/completions
 ```
 
 Examples:
@@ -14,18 +13,12 @@ Examples:
 ```text
 /vergex/nexus/v1/chat/completions
 /vergex/kronos/v1/chat/completions
-/nofx/kronos/chat/completions
+/nofx/kronos/v1/chat/completions
 ```
 
-The route is intentionally lowercase-friendly because some platforms validate URL shape during configuration. The proxy canonicalizes known names for storage.
+The route is intentionally lowercase-friendly because some platforms validate URL shape during configuration. The proxy canonicalizes known names for storage. For accepted chat traffic, route identity is authoritative; body or header metadata can be captured but cannot override `platform` or `agent`.
 
-Fallback identity sources, in priority order:
-
-1. Body fields or metadata: `platform_name`, `platform`, `source_platform`, `trading_platform`, `agent_name`, `agent`, `strategy_name`, `strategy`.
-2. Headers: `X-Platform-Name`, `X-Platform`, `X-Agent-Name`, `X-Agent`, `X-Strategy-Name`.
-3. Route path.
-4. Prompt text `Agent: <name>` for Agent only.
-5. `UNKNOWN`.
+The only non-chat route intentionally exposed for platform traffic is `GET /{platform}/{agent}/v1/models`, plus authenticated root `GET /healthz` for service monitoring. Other paths return `403 Forbidden`.
 
 Model name is never used as Agent name.
 
@@ -38,7 +31,7 @@ https://api.mrtluh.cn/vergex/kronos/v1
 https://api.mrtluh.cn/vergex/nexus/v1
 ```
 
-Vergex will then call `/chat/completions` relative to that base. The proxy records all requests and returns safe wait/watch responses in capture mode. This avoids consuming upstream tokens while still collecting market data and prompt samples.
+Vergex will then call `/chat/completions` relative to that base. The proxy only accepts the resulting exact path and returns `403` for broader compatibility aliases. This keeps the public surface small while still collecting market data and prompt samples in capture mode.
 
 Debug mode can temporarily pass traffic to an upstream LLM:
 
