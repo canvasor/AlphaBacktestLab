@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# AlphaBacktestLab local runtime data
+logs/
+*.sqlite
+*.sqlite-*
