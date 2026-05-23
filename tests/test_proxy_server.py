@@ -654,6 +654,58 @@ class AlphaProxyServerTest(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=5)
 
+    def test_capture_chat_completion_applies_configured_delay(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "proxy.sqlite"
+            cfg = ProxyConfig(
+                db_path=str(db_path),
+                host="127.0.0.1",
+                port=0,
+                mode="capture",
+                local_api_key=None,
+                require_auth=False,
+                upstream_api_key=None,
+                upstream_api_base=None,
+                upstream_model=None,
+                timeout_seconds=10,
+            )
+            cfg.capture_delay_seconds_min = 15.0
+            cfg.capture_delay_seconds_max = 30.0
+            httpd = create_server(cfg)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                body = json.dumps(
+                    {
+                        "model": "deepseek-v4-pro",
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "user", "content": "**Timestamp**: 2026-05-01 04:16:04 UTC\n\n### ZECUSDT"},
+                        ],
+                    }
+                )
+                with patch("alpha_backtest_lab.proxy.server.random.uniform", return_value=18.75) as uniform:
+                    with patch("alpha_backtest_lab.proxy.server.time.sleep") as sleep:
+                        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request(
+                            "POST",
+                            "/vergex/nexus/v1/chat/completions",
+                            body=body,
+                            headers={"content-type": "application/json"},
+                        )
+                        response = conn.getresponse()
+                        response.read()
+                        conn.close()
+
+                self.assertEqual(response.status, 200)
+                uniform.assert_called_once_with(15.0, 30.0)
+                sleep.assert_called_once_with(18.75)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

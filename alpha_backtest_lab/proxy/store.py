@@ -327,7 +327,7 @@ class ProxyStore:
             "_tool": "watch",
             "action": 10,
             "symbol": parsed.symbols[0] if parsed.symbols else "UNKNOWN",
-            "reasoning": "proxy captured market snapshot; no live decision generated",
+            "reasoning": "信号模糊，暂无明显趋势，空仓等待明确触发。",
             "confidence": 50,
         }
         decision_raw = {

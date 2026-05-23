@@ -37,6 +37,8 @@ def main() -> None:
         upstream_model=env_cfg.upstream_model,
         timeout_seconds=env_cfg.timeout_seconds,
         max_body_bytes=env_cfg.max_body_bytes,
+        capture_delay_seconds_min=env_cfg.capture_delay_seconds_min,
+        capture_delay_seconds_max=env_cfg.capture_delay_seconds_max,
     )
     server = create_server(cfg)
     print(f"AlphaBacktestLab LLM proxy listening on http://{cfg.host}:{server.server_address[1]} mode={cfg.mode} db={cfg.db_path}")

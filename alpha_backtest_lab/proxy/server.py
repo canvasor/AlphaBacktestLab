@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import hmac
 import re
 import sys
@@ -111,7 +112,8 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             upstream_model = None
             error = None
 
-            if is_health_probe_request(parsed, body):
+            health_probe_request = is_health_probe_request(parsed, body)
+            if health_probe_request:
                 response_payload = build_generic_chat_completion(parsed, body)
             elif cfg.mode == "debug":
                 upstream_model = cfg.upstream_model
@@ -135,6 +137,7 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             else:
                 response_payload = build_generic_chat_completion(parsed, body)
 
+            _maybe_apply_capture_delay(cfg, health_probe_request=health_probe_request)
             latency_ms = int((time.monotonic() - started) * 1000)
             try:
                 store = ProxyStore(cfg.db_path)
@@ -308,6 +311,18 @@ def _match_models_path(path: str) -> tuple[str, str] | None:
 
 def _is_models_path(path: str) -> bool:
     return _match_models_path(path) is not None
+
+
+def _maybe_apply_capture_delay(cfg: ProxyConfig, *, health_probe_request: bool) -> float:
+    if cfg.mode != "capture" or health_probe_request:
+        return 0.0
+    delay_min = max(0.0, float(getattr(cfg, "capture_delay_seconds_min", 0.0) or 0.0))
+    delay_max = max(delay_min, float(getattr(cfg, "capture_delay_seconds_max", 0.0) or 0.0))
+    if delay_max <= 0.0:
+        return 0.0
+    delay_seconds = delay_min if delay_max == delay_min else random.uniform(delay_min, delay_max)
+    time.sleep(delay_seconds)
+    return delay_seconds
 
 
 def _apply_route_identity(parsed: ParsedPrompt, *, platform_name: str, agent_name: str) -> None:

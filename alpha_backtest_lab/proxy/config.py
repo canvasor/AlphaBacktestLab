@@ -20,6 +20,8 @@ class ProxyConfig:
     upstream_model: Optional[str]
     timeout_seconds: int
     max_body_bytes: int = 1048576
+    capture_delay_seconds_min: float = 0.0
+    capture_delay_seconds_max: float = 0.0
 
     @classmethod
     def from_env(cls) -> "ProxyConfig":
@@ -38,6 +40,8 @@ class ProxyConfig:
             upstream_model=_empty_to_none(os.getenv("LLM_MODEL")),
             timeout_seconds=int(_first_env("ALPHA_PROXY_TIMEOUT", "VERGEX_PROXY_TIMEOUT", default="180")),
             max_body_bytes=int(_first_env("ALPHA_PROXY_MAX_BODY_BYTES", "VERGEX_PROXY_MAX_BODY_BYTES", default="1048576")),
+            capture_delay_seconds_min=float(_first_env("ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS", "VERGEX_PROXY_CAPTURE_DELAY_MIN_SECONDS", default="15")),
+            capture_delay_seconds_max=float(_first_env("ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS", "VERGEX_PROXY_CAPTURE_DELAY_MAX_SECONDS", default="30")),
         )
 
 

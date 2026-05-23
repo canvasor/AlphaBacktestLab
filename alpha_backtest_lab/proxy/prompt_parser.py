@@ -206,8 +206,13 @@ def _normalize_timestamp(raw: str) -> str:
 
 def _extract_symbols(text: str) -> list[str]:
     symbols = set()
-    for match in re.finditer(r"(?m)^#{3,6}\s+([A-Z0-9]{2,30}USDT)\b", text or ""):
-        symbols.add(match.group(1))
+    patterns = [
+        r"(?m)^#{3,6}\s+([A-Z0-9]{2,30}USDT)\b",
+        r"(?im)^===\s*([A-Z0-9]{2,30}USDT)\s+Market Data\s*===",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, text or ""):
+            symbols.add(match.group(1))
     return sorted(symbols)
 
 

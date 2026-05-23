@@ -81,6 +81,8 @@ Capture mode, recommended for normal data collection:
 
 ```bash
 export ALPHA_PROXY_API_KEY='replace-with-a-long-random-token'
+export ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS=15
+export ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS=30
 ./scripts/run_proxy_job.py start --host 0.0.0.0 --port 30007 --db alpha_backtest_lab.sqlite --mode capture
 ```
 
@@ -109,7 +111,7 @@ Job control:
 
 ## Modes
 
-`capture` mode records every request and returns a deterministic local response. If the request provides a safe wait/watch tool, the proxy returns a tool/function call for every detected symbol. Otherwise it returns OpenAI-compatible text or JSON. This mode does not call any upstream LLM.
+`capture` mode records every request and returns a deterministic local response. If the request provides a safe wait/watch tool, the proxy returns a tool/function call for every detected symbol. Otherwise it returns OpenAI-compatible text or JSON. This mode does not call any upstream LLM. Chat responses are delayed by `ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS` to `ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS` seconds by default to resemble normal model latency; set both to `0` for local fast testing.
 
 `debug` mode records every request and forwards chat completions to the configured upstream LLM. The proxy forces upstream streaming off so it can inspect the response. If the upstream returns an error or fails to produce a required tool/function call, the proxy falls back to the deterministic local response and stores the fallback reason.
 

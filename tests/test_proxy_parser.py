@@ -90,6 +90,32 @@ class AlphaProxyParserTest(unittest.TestCase):
         self.assertEqual(parsed.platform_name, "Nofx")
         self.assertEqual(parsed.agent_name, "Kronos")
 
+    def test_extracts_symbols_from_nofx_market_data_sections(self):
+        parsed = parse_chat_completion_request(
+            {
+                "model": "deepseek-v4-flash",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "## Current Positions\n"
+                            "1. ZECUSDT SHORT | Entry 619.2900 Current 618.7200\n\n"
+                            "=== ZECUSDT Market Data ===\n"
+                            "current_price = 620.3200\n\n"
+                            "=== HYPEUSDT Market Data ===\n"
+                            "current_price = 30.1200\n"
+                        ),
+                    }
+                ],
+            },
+            platform_hint="nofx",
+            agent_hint="kronos",
+        )
+
+        self.assertEqual(parsed.platform_name, "Nofx")
+        self.assertEqual(parsed.agent_name, "Kronos")
+        self.assertEqual(parsed.symbols, ["HYPEUSDT", "ZECUSDT"])
+
 
 if __name__ == "__main__":
     unittest.main()
