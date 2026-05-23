@@ -1,75 +1,102 @@
 # AlphaBacktestLab
 
-AlphaBacktestLab is a standalone lab for AI trading data capture, strategy replay, backtesting, and future live signal generation. The current implementation is intentionally narrow: it provides an OpenAI-compatible LLM proxy that captures platform prompts and returns deterministic safe responses, so historical market/prompt data can be collected without spending tokens during normal capture runs.
+AlphaBacktestLab 是一个独立的 AI 交易实验项目，用于平台提示词和行情数据采集、策略回放、回测，以及后续实盘信号生成。当前实现范围刻意收窄：项目提供一个 OpenAI 兼容的 LLM 代理，采集平台请求并返回确定性的安全响应，使常规 `capture` 采集不消耗上游模型 token。
 
-## Background
+## 背景
 
-Vergex is an AI trading platform that can be configured with a third-party OpenAI-compatible LLM API. In this project the proxy is configured as the Vergex model endpoint, receives prompt and market context, records the full request/response data, and returns a stable response that keeps Vergex from erroring. Vergex Agent names such as `Kronos` and `Nexus` are not the same thing as model names such as `deepseek-v4-flash` or `gpt-5.5`; the proxy stores both separately. The preferred way to identify an Agent is the route, for example `/vergex/nexus/v1`.
+Vergex 可以配置第三方 OpenAI 兼容模型接口。本项目把代理配置为 Vergex 的模型端点，接收提示词和行情上下文，完整记录请求/响应数据，并返回稳定响应，避免平台调用报错。
 
-nofx is a local AI trading system under `~/nofx/nofx`. Its strategy JSON files are currently under `~/nofx/strategies/*.json`. AlphaBacktestLab will add a nofx adapter later so the same capture, replay, backtest, and live-signal pipeline can be shared across Vergex and nofx.
+Vergex 的 Agent 名称（例如 `Kronos`、`Nexus`）不是模型名称（例如 `deepseek-v4-flash`、`gpt-5.5`）。代理会分别存储平台、Agent 和模型。平台和 Agent 以路由为准，例如 `/vergex/nexus/v1`。
 
-## Current Scope
+nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位于 `~/nofx/strategies/*.json`。当前代理已经支持 nofx 的 HTTP capture 响应格式，后续可以继续补本地 adapter、回放和回测能力。
 
-Implemented now:
+## 当前范围
 
-- OpenAI-compatible `chat/completions` proxy.
-- Platform and Agent extraction from URL, headers, body, or metadata.
-- Request capture into SQLite, including health/model/listing requests.
-- Deterministic safe local response for capture mode.
-- Debug mode passthrough to an upstream LLM using `LLM_API_KEY`, `LLM_API_BASE`, and `LLM_MODEL`.
-- Auth with `ALPHA_PROXY_API_KEY` on public deployments.
-- Background start/status/stop script for port `30007`.
+已经实现：
 
-Not implemented yet:
+- OpenAI 兼容的 `chat/completions` 代理。
+- 仅接受固定平台/Agent 路由，降低公网扫描面。
+- 从 URL 路由解析平台和 Agent，并作为可信身份落库。
+- 请求写入 SQLite，包括 chat、models、health、鉴权失败等审计信息；`403` 请求不落库。
+- `capture` 模式返回确定性安全响应，不请求上游模型。
+- Vergex capture：支持 `tool_calls/function_call` 的 watch 响应，也支持无工具请求的中文文本兜底。
+- nofx capture：返回 `<reasoning>` 与 `<decision>` 包裹的 JSON，持仓返回 `hold`，空仓返回 `wait`。
+- `capture` 响应默认延迟 15-30 秒，模拟正常模型响应时间。
+- `debug` 模式通过 `LLM_API_KEY`、`LLM_API_BASE`、`LLM_MODEL` 透传到上游 LLM，用于协议调试。
+- 公网部署可通过 `ALPHA_PROXY_API_KEY` 鉴权。
+- 支持 `30007` 端口的后台 start/status/stop 脚本。
 
-- Code strategy backtest engine.
-- LLM backtest engine.
-- nofx strategy import/execution.
-- Live trading signal generation.
+暂未实现：
 
-Those features are documented in `docs/roadmap.md` and should be implemented after enough capture data has been collected.
+- 代码策略回测引擎。
+- LLM 回放/回测引擎。
+- nofx 策略 JSON 导入和本地执行。
+- 基于回测参数的实盘信号生成。
 
-## Endpoint Convention
+这些后续工作在 [docs/roadmap.md](docs/roadmap.md) 中说明，应在采集到足够真实样本后再展开。
 
-Use the path shape to identify platform and Agent:
+## 接口约定
 
-- Vergex Nexus API base: `https://api.mrtluh.cn/vergex/nexus/v1`
-- Vergex chat endpoint: `https://api.mrtluh.cn/vergex/nexus/v1/chat/completions`
-- nofx Kronos API base: `https://api.mrtluh.cn/nofx/kronos/v1`
-- nofx chat endpoint: `https://api.mrtluh.cn/nofx/kronos/v1/chat/completions`
+平台配置 API Base 时使用以下格式：
 
-Lowercase route values are supported. They are canonicalized in storage, for example `vergex` becomes `Vergex` and `nexus` becomes `Nexus`.
+```text
+https://api.example.com/{platform}/{agent}/v1
+```
 
-Accepted chat path:
+示例：
 
-- `/{platform}/{agent}/v1/chat/completions`
+```text
+https://api.example.com/vergex/nexus/v1
+https://api.example.com/vergex/kronos/v1
+https://api.example.com/nofx/kronos/v1
+```
 
-Accepted model path:
+平台相对拼接 `/chat/completions` 后，实际请求为：
 
-- `/{platform}/{agent}/v1/models`
+```text
+https://api.example.com/{platform}/{agent}/v1/chat/completions
+```
 
-Health check:
+代理只接受以下 chat 路径：
 
-- `/healthz` returns `{"ok": true}` after auth validation.
+```text
+/{platform}/{agent}/v1/chat/completions
+```
 
-Any other route returns `403 Forbidden` before request parsing.
+代理只接受以下 models 路径：
 
-## Auth
+```text
+/{platform}/{agent}/v1/models
+```
 
-For public deployment, set `ALPHA_PROXY_API_KEY`. When this value is set, auth is required by default.
+健康检查路径固定为：
 
-Accepted auth headers:
+```text
+/healthz
+```
 
-- `Authorization: Bearer <ALPHA_PROXY_API_KEY>`
-- `X-Api-Key: <ALPHA_PROXY_API_KEY>`
+启用鉴权时，`/healthz` 也需要通过鉴权。其他所有路径返回 `403 Forbidden`，且 `403` 请求不写入数据库。
 
-Legacy `VERGEX_PROXY_*` environment variables are still accepted as fallbacks so existing launch scripts do not break immediately.
+路由值可以使用小写，落库时会规范化：例如 `vergex` 存为 `Vergex`，`nexus` 存为 `Nexus`。
 
-Public deployments can further reduce scan noise by setting `ALPHA_PROXY_MAX_BODY_BYTES` to a conservative limit; the default is `1048576` bytes.
+## 鉴权
 
-## Run
+公网部署必须设置 `ALPHA_PROXY_API_KEY`。设置后默认要求所有有效路由带鉴权。
 
-Install dependencies:
+支持两种请求头：
+
+```text
+Authorization: Bearer <ALPHA_PROXY_API_KEY>
+X-Api-Key: <ALPHA_PROXY_API_KEY>
+```
+
+历史 `VERGEX_PROXY_*` 环境变量仍作为兼容 fallback 保留，方便旧启动脚本平滑迁移。
+
+公网部署还可以设置 `ALPHA_PROXY_MAX_BODY_BYTES` 限制请求体大小，默认值为 `1048576` 字节。
+
+## 启动
+
+安装依赖：
 
 ```bash
 python3 -m venv .venv
@@ -77,7 +104,7 @@ python3 -m venv .venv
 pip install -r requirements.txt
 ```
 
-Capture mode, recommended for normal data collection:
+常规采集使用 `capture` 模式：
 
 ```bash
 export ALPHA_PROXY_API_KEY='replace-with-a-long-random-token'
@@ -86,52 +113,56 @@ export ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS=30
 ./scripts/run_proxy_job.py start --host 0.0.0.0 --port 30007 --db alpha_backtest_lab.sqlite --mode capture
 ```
 
-Debug mode, used only while learning a platform's exact request/response format:
+协议调试才使用 `debug` 模式：
 
 ```bash
 export ALPHA_PROXY_API_KEY='replace-with-a-long-random-token'
 export LLM_API_KEY='upstream-key'
-export LLM_API_BASE='https://upstream.example/v1'
+export LLM_API_BASE='https://api.example.com/upstream/v1'
 export LLM_MODEL='deepseek-v4-flash'
 ./scripts/run_proxy_job.py start --host 0.0.0.0 --port 30007 --db alpha_backtest_lab.sqlite --mode debug
 ```
 
-Foreground run for local troubleshooting:
+本地前台排查：
 
 ```bash
 ./scripts/run_proxy.py --host 0.0.0.0 --port 30007 --db alpha_backtest_lab.sqlite --mode capture --require-auth --api-key "$ALPHA_PROXY_API_KEY"
 ```
 
-Job control:
+后台任务控制：
 
 ```bash
 ./scripts/run_proxy_job.py status --port 30007
 ./scripts/run_proxy_job.py stop --port 30007
 ```
 
-## Modes
+## 模式说明
 
-`capture` mode records every request and returns a deterministic local response. If the request provides a safe wait/watch tool, the proxy returns a tool/function call for every detected symbol. Otherwise it returns OpenAI-compatible text or JSON. This mode does not call any upstream LLM. Chat responses are delayed by `ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS` to `ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS` seconds by default to resemble normal model latency; set both to `0` for local fast testing.
+`capture` 模式记录请求并返回确定性安全响应，不调用上游 LLM。
 
-`debug` mode records every request and forwards chat completions to the configured upstream LLM. The proxy forces upstream streaming off so it can inspect the response. If the upstream returns an error or fails to produce a required tool/function call, the proxy falls back to the deterministic local response and stores the fallback reason.
+- Vergex：如果请求提供安全的 `watch`/`observe`/`wait` 工具，代理会为每个识别到的币种返回工具调用；如果请求不带工具，则返回中文等待文本：`信号模糊，暂无明显趋势，空仓等待明确触发。`
+- nofx：返回 nofx 期望的 `<reasoning>` 与 `<decision>` 格式。已有持仓返回 `hold`，无持仓时对识别到的币种返回 `wait`。
+- 默认延迟由 `ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS` 到 `ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS` 控制，默认 15-30 秒。本地快速测试可把两者都设为 `0`。
 
-Future `backtest` and `live` modes are reserved in the roadmap. They should be implemented as explicit jobs/services instead of being hidden inside the capture proxy.
+`debug` 模式记录请求，并把 chat completion 转发到配置好的上游 LLM。代理会关闭上游 streaming，以便检查响应结构。如果上游返回错误，或平台要求工具调用但上游没有返回工具调用，代理会回退到本地确定性安全响应并记录原因。
 
-## Database
+后续 `backtest` 和 `live` 模式保留在路线图中，应该作为明确的作业/服务实现，不混入当前 capture 代理。
 
-Default database path is `alpha_backtest_lab.sqlite`. Important tables:
+## 数据库
 
-- `agents`: canonical `platform_name` plus `agent_name` identity.
-- `proxy_llm_requests`: parsed OpenAI-compatible LLM requests and responses.
-- `proxy_http_requests`: all HTTP responses, including health checks, auth failures, and model list requests.
-- `decisions`, `prompts`, `prompts_fts`: replay-compatible rows kept from the original Vergex analysis workflow.
+默认数据库路径为 `alpha_backtest_lab.sqlite`。主要表：
 
-Request headers are stored with auth-sensitive values redacted.
+- `agents`：平台名与 Agent 名的规范身份。
+- `proxy_llm_requests`：解析后的 OpenAI 兼容 LLM 请求和响应。
+- `proxy_http_requests`：HTTP 审计记录，包括 health、auth failure、models 等非 403 响应。
+- `decisions`、`prompts`、`prompts_fts`：保留给回放兼容的决策和提示词数据。
 
-## Tests
+请求头会自动脱敏鉴权敏感字段后再写库。
+
+## 测试
 
 ```bash
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
-The current tests cover parser behavior, route extraction, auth, health/model audit records, debug passthrough fallback, deterministic watch responses, SQLite writes, and background command construction.
+当前测试覆盖解析器、严格路由、鉴权、health/models 审计、请求体大小限制、capture 延迟、Vergex 响应、nofx 响应、debug fallback、SQLite 写入和后台启动命令。

@@ -1,106 +1,107 @@
-# Roadmap
+# 路线图
 
-AlphaBacktestLab should grow in stages. The current repository starts with capture because historical prompts and market snapshots are the raw material needed for reliable backtests and live behavior.
+AlphaBacktestLab 按阶段演进。当前仓库先做 capture，因为真实提示词和行情快照是可靠回测与实盘行为的基础数据。
 
-## Phase 0: Proxy Capture
+## 阶段 0：代理采集
 
-Status: implemented.
+状态：已实现。
 
-Responsibilities:
+职责：
 
-- Accept OpenAI-compatible requests from Vergex and future nofx adapters.
-- Identify `platform_name`, `agent_name`, and requested model separately.
-- Persist raw request, parsed prompt, raw response, response kind, latency, and errors.
-- Return deterministic wait/watch responses in capture mode.
-- Forward to a configured upstream LLM only in debug mode.
-- Record health/model/listing requests for platform integration debugging.
+- 接收 Vergex 和 nofx 的 OpenAI 兼容请求。
+- 分别识别 `platform_name`、`agent_name` 和请求模型。
+- 持久化原始请求、解析后的提示词、原始响应、响应类型、延迟和错误。
+- `capture` 模式返回确定性的安全 `wait`/`watch`/`hold` 响应。
+- 仅在 `debug` 模式转发到配置好的上游 LLM。
+- 记录 health/models 等集成调试请求。
+- 对公网只开放严格白名单路径，其他路径返回 `403`。
 
-## Phase 1: Platform Adapters
+## 阶段 1：平台适配器
 
-Vergex adapter:
+Vergex 适配：
 
-- Treat the configured API base as `/{platform}/{agent}/v1`.
-- Use route Agent identity before prompt/body hints.
-- Preserve compatibility with legacy `/{agent}/v1` routes while migrating configs to `/vergex/{agent}/v1`.
-- Continue returning safe wait/watch signals during capture so Vergex remains operational.
+- 平台 API Base 统一为 `/{platform}/{agent}/v1`。
+- 路由中的 Agent 身份优先于 prompt/body/header 中的提示。
+- 只接受 `/{platform}/{agent}/v1/chat/completions` 与 `/{platform}/{agent}/v1/models`，不再保留旧兼容路由。
+- `capture` 期间继续返回安全 `watch` 或中文等待响应，使 Vergex 可以稳定运行。
 
-nofx adapter:
+nofx 适配：
 
-- Target local system under `~/nofx/nofx`.
-- Read strategy definitions from `~/nofx/strategies/*.json`.
-- Map nofx request JSON into the shared captured-prompt schema.
-- Define nofx response adapters separately from Vergex response adapters if nofx requires a different signal contract.
+- 支持 HTTP capture 接入。
+- 从 nofx prompt 的 `=== SYMBOL Market Data ===` 段落提取币种。
+- 按 nofx 期望返回 `<reasoning>` 与 `<decision>`，并保证 `<decision>` 内 JSON 可解析。
+- 后续再读取 `~/nofx/nofx` 和 `~/nofx/strategies/*.json` 做本地策略导入。
 
-## Phase 2: Shared Data Model
+## 阶段 2：共享数据模型
 
-Planned tables or equivalent models:
+计划中的表或等价模型：
 
-- `platforms`: platform registry, route prefix, adapter name, enabled flag.
-- `agents`: platform plus Agent identity.
-- `market_snapshots`: normalized symbol/timeframe candles, indicators, funding, and metadata.
-- `strategy_definitions`: strategy owner, code entrypoint or LLM prompt family, version, enabled flag.
-- `strategy_parameters`: one row per parameter with type, default, bounds, enum values, and grid values.
-- `strategy_parameter_sets`: concrete parameter set snapshots used by a run.
-- `backtest_runs`: run metadata, data window, engine type, commit hash, and status.
-- `backtest_grid_points`: grid-search point identity and parameter set linkage.
-- `backtest_results`: metrics, fills, equity curve references, and error state.
-- `llm_prompt_templates`: prompt versions, response schema, and model requirements.
-- `llm_backtest_runs`: prompt/model/config replay metadata.
-- `live_signal_requests`: live request input snapshot and selected strategy params.
-- `live_signals`: normalized output signal, raw adapter response, validation status, and execution handoff state.
+- `platforms`：平台注册信息、路由前缀、adapter 名、启用状态。
+- `agents`：平台与 Agent 身份。
+- `market_snapshots`：标准化后的币种、周期 K 线、指标、资金费率和元数据。
+- `strategy_definitions`：策略归属、代码入口或 LLM prompt family、版本、启用状态。
+- `strategy_parameters`：参数类型、默认值、边界、枚举值和网格值。
+- `strategy_parameter_sets`：一次运行使用的具体参数快照。
+- `backtest_runs`：运行元数据、数据窗口、引擎类型、commit hash 和状态。
+- `backtest_grid_points`：网格搜索点和参数集合关联。
+- `backtest_results`：指标、成交、权益曲线引用和错误状态。
+- `llm_prompt_templates`：prompt 版本、响应 schema 和模型要求。
+- `llm_backtest_runs`：prompt/model/config 回放元数据。
+- `live_signal_requests`：实盘请求输入快照和选定策略参数。
+- `live_signals`：归一化输出信号、原始 adapter 响应、校验状态和执行交接状态。
 
-The parameter tables should store all values needed to reproduce a code strategy run. Grid search must expand from persisted parameter metadata rather than hard-coded script arguments.
+参数表应保存复现代码策略运行所需的全部值。网格搜索必须从持久化参数元数据展开，不能依赖脚本里的硬编码参数。
 
-## Phase 3: Code Strategy Backtesting
+## 阶段 3：代码策略回测
 
-Code strategies should declare parameters through configuration, not implicit constants. A backtest job should:
+代码策略应通过配置声明参数，而不是隐式常量。回测任务应：
 
-1. Load strategy definition and parameter schema.
-2. Generate parameter sets from grid values or named presets.
-3. Persist every parameter set before execution.
-4. Run the strategy over a fixed market-data window.
-5. Persist metrics and failure states for every grid point.
-6. Rank parameter sets by configurable objective metrics.
+1. 加载策略定义和参数 schema。
+2. 从网格值或命名 preset 生成参数集合。
+3. 执行前持久化每一组参数。
+4. 在固定行情窗口上运行策略。
+5. 为每个网格点持久化指标和失败状态。
+6. 按可配置目标指标排序参数集合。
 
-This allows commands such as `run_backtest_grid --strategy kronos_breakout --window 10d` to be reproducible and queryable from SQLite.
+这样类似 `run_backtest_grid --strategy kronos_breakout --window 10d` 的命令才能被 SQLite 查询和复现。
 
-## Phase 4: LLM Backtesting
+## 阶段 4：LLM 回放/回测
 
-LLM backtesting should replay captured platform prompts against prompt templates and model configs.
+LLM 回测应使用已采集的平台 prompt，针对 prompt 模板和模型配置做回放。
 
-Vergex path:
+Vergex 路径：
 
-- Use captured `proxy_llm_requests` as source data.
-- Preserve original model, Agent, prompt text, symbols, and timestamp.
-- Swap prompt templates or model configs in a controlled run.
-- Validate the response against the platform's required tool/function schema.
-- Persist raw LLM output, normalized signal, validation errors, and token/cost metadata.
+- 使用 `proxy_llm_requests` 作为源数据。
+- 保留原始模型、Agent、prompt 文本、币种和时间戳。
+- 在受控运行中替换 prompt 模板或模型配置。
+- 按平台要求的 tool/function schema 校验响应。
+- 持久化原始 LLM 输出、归一化信号、校验错误和 token/成本元数据。
 
-nofx path:
+nofx 路径：
 
-- Load strategy JSON from `~/nofx/strategies/*.json`.
-- Convert strategy JSON into an LLM prompt/config record.
-- Replay nofx-style market snapshots through the same validation pipeline.
+- 从 `~/nofx/strategies/*.json` 加载策略 JSON。
+- 将策略 JSON 转为 LLM prompt/config 记录。
+- 通过同一校验管线回放 nofx 风格行情快照。
 
-## Phase 5: Live Signal Mode
+## 阶段 5：实盘信号模式
 
-Live mode should not behave like capture mode. It should:
+`live` 模式不能像 `capture` 模式一样只返回固定安全响应。它应：
 
-- Select the best known parameter set from backtest results.
-- Fetch or receive current market data from the platform adapter.
-- Execute code strategy analysis or LLM analysis depending on the strategy definition.
-- Validate output against the platform signal schema.
-- Return only safe, schema-compliant trading signals.
-- Persist every live input, selected parameter set, output signal, and validation result.
+- 从回测结果中选择已知最优参数集合。
+- 从平台 adapter 获取或接收当前行情数据。
+- 按策略定义执行代码策略分析或 LLM 分析。
+- 按平台信号 schema 校验输出。
+- 只返回安全、schema 合规的交易信号。
+- 持久化每次实盘输入、选定参数、输出信号和校验结果。
 
-For Vergex live operation, if a symbol has no valid signal, return that symbol's wait/watch state instead of calling an LLM unnecessarily.
+对于 Vergex 实盘，如果某个币种没有有效信号，应返回该币种的 `wait`/`watch` 状态，而不是无必要地调用 LLM。
 
-## Phase 6: Operations
+## 阶段 6：运维
 
-Operational work after core behavior is stable:
+核心行为稳定后的运维工作：
 
-- Add migrations instead of one-shot `CREATE TABLE IF NOT EXISTS` schema changes.
-- Add retention/export jobs for captured prompt data.
-- Add dashboards or reports for capture volume, token avoidance, and strategy quality.
-- Add deployment unit files or container packaging for the proxy.
-- Add secret rotation guidance for public `api.mrtluh.cn` deployment.
+- 用 migration 替代一次性 `CREATE TABLE IF NOT EXISTS` schema 改动。
+- 增加采集 prompt 数据的保留和导出任务。
+- 增加采集量、token 节省、策略质量的看板或报告。
+- 增加代理的 systemd unit 或容器化部署。
+- 增加公网 `https://api.example.com` 部署的密钥轮换说明。
