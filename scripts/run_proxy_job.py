@@ -155,9 +155,12 @@ def launch_background(args: argparse.Namespace) -> int:
 
 
 def run_foreground(args: argparse.Namespace) -> int:
+    from alpha_backtest_lab.proxy.logging_config import setup_logging
+
+    logger = setup_logging()
     command = build_foreground_command(args, python_executable=args.python)
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    print(f"[alpha-proxy-job] command: {' '.join(command)}", flush=True)
+    logger.info("foreground command: %s", " ".join(command))
     completed = subprocess.run(command, cwd=ROOT, check=False, env=env)
     _cleanup_own_pid(args)
     return completed.returncode

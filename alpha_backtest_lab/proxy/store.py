@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from .logging_config import get_logger
 from .prompt_parser import ParsedPrompt
+
+log = get_logger("store")
 
 
 @dataclass
@@ -26,10 +29,12 @@ class ProxyStore:
         except sqlite3.DatabaseError:
             pass
         self.init_schema()
+        log.debug("sqlite connection opened db=%s", db_path)
 
     def close(self) -> None:
         self.conn.commit()
         self.conn.close()
+        log.debug("sqlite connection closed")
 
     def init_schema(self) -> None:
         self.conn.executescript(
@@ -228,6 +233,13 @@ class ProxyStore:
             now=now,
         )
         self.conn.commit()
+        log.info(
+            "capture saved platform=%s agent=%s model=%s request_id=%s",
+            parsed.platform_name,
+            parsed.agent_name,
+            parsed.requested_model,
+            request_id,
+        )
         return CaptureRecord(
             proxy_request_id=int(cur.lastrowid),
             agent_id=agent_id,
@@ -290,6 +302,7 @@ class ProxyStore:
             ),
         )
         self.conn.commit()
+        log.debug("http audit saved method=%s path=%s status=%d", method.upper(), path, int(status_code))
         return int(cur.lastrowid)
 
     def _ensure_agent(self, platform_name: str, agent_name: str, now: str) -> str:

@@ -10,11 +10,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from alpha_backtest_lab.proxy.config import ProxyConfig
+from alpha_backtest_lab.proxy.logging_config import setup_logging
 from alpha_backtest_lab.proxy.server import create_server
 
 
 def main() -> None:
     env_cfg = ProxyConfig.from_env()
+    logger = setup_logging()
     parser = argparse.ArgumentParser(description="Run the AlphaBacktestLab OpenAI-compatible LLM proxy.")
     parser.add_argument("--db", default=env_cfg.db_path)
     parser.add_argument("--host", default=env_cfg.host)
@@ -39,13 +41,15 @@ def main() -> None:
         max_body_bytes=env_cfg.max_body_bytes,
         capture_delay_seconds_min=env_cfg.capture_delay_seconds_min,
         capture_delay_seconds_max=env_cfg.capture_delay_seconds_max,
+        log_level=env_cfg.log_level,
+        log_format=env_cfg.log_format,
     )
     server = create_server(cfg)
-    print(f"AlphaBacktestLab LLM proxy listening on http://{cfg.host}:{server.server_address[1]} mode={cfg.mode} db={cfg.db_path}")
+    logger.info("proxy listening host=%s port=%d mode=%s db=%s", cfg.host, server.server_address[1], cfg.mode, cfg.db_path)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        logger.info("proxy shutting down (keyboard interrupt)")
     finally:
         server.server_close()
 

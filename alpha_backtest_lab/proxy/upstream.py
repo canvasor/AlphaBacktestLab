@@ -6,6 +6,9 @@ from typing import Any
 import requests
 
 from .config import ProxyConfig
+from .logging_config import get_logger
+
+log = get_logger("upstream")
 
 
 def forward_debug_request(
@@ -27,6 +30,7 @@ def forward_debug_request(
     if cfg.upstream_api_key:
         headers["Authorization"] = f"Bearer {cfg.upstream_api_key}"
 
+    log.info("forwarding to upstream url=%s model=%s timeout=%ds", url, cfg.upstream_model, cfg.timeout_seconds)
     client = session or requests.Session()
     response = client.post(
         url=url,
@@ -34,7 +38,13 @@ def forward_debug_request(
         headers=headers,
         timeout=cfg.timeout_seconds,
     )
+    log.debug(
+        "upstream responded status=%d content_length=%s",
+        response.status_code,
+        response.headers.get("content-length", "?"),
+    )
     try:
         return response.json(), int(response.status_code)
     except Exception:
+        log.warning("upstream response not JSON (length=%d)", len(response.text))
         return {"error": response.text}, int(response.status_code)

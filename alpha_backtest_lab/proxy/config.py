@@ -22,6 +22,8 @@ class ProxyConfig:
     max_body_bytes: int = 1048576
     capture_delay_seconds_min: float = 0.0
     capture_delay_seconds_max: float = 0.0
+    log_level: str = "INFO"
+    log_format: str = "text"
 
     @classmethod
     def from_env(cls) -> "ProxyConfig":
@@ -42,6 +44,8 @@ class ProxyConfig:
             max_body_bytes=int(_first_env("ALPHA_PROXY_MAX_BODY_BYTES", "VERGEX_PROXY_MAX_BODY_BYTES", default="1048576")),
             capture_delay_seconds_min=float(_first_env("ALPHA_PROXY_CAPTURE_DELAY_MIN_SECONDS", "VERGEX_PROXY_CAPTURE_DELAY_MIN_SECONDS", default="15")),
             capture_delay_seconds_max=float(_first_env("ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS", "VERGEX_PROXY_CAPTURE_DELAY_MAX_SECONDS", default="30")),
+            log_level=_first_env("ALPHA_PROXY_LOG_LEVEL", "VERGEX_PROXY_LOG_LEVEL", default="INFO").strip().upper() or "INFO",
+            log_format=_first_env("ALPHA_PROXY_LOG_FORMAT", "VERGEX_PROXY_LOG_FORMAT", default="text").strip().lower() or "text",
         )
 
 

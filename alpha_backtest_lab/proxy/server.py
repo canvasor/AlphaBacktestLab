@@ -4,7 +4,6 @@ import json
 import random
 import hmac
 import re
-import sys
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import ProxyConfig
+from .logging_config import RequestContext, get_logger, new_request_id, set_request_context
 from .prompt_parser import ParsedPrompt, _clean_agent_name, _clean_platform_name, parse_chat_completion_request
 from .responses import (
     build_chat_completion_stream_events,
@@ -21,6 +21,8 @@ from .responses import (
 )
 from .store import ProxyStore
 from .upstream import forward_debug_request
+
+log = get_logger("server")
 
 
 _CHAT_COMPLETIONS_ROUTE = re.compile(r"^/(?P<platform>[A-Za-z0-9_.:-]+)/(?P<agent>[A-Za-z0-9_.:-]+)/v1/chat/completions$")
@@ -38,144 +40,178 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
 
         def do_GET(self) -> None:
             self._start_request_audit()
-            request_path = _request_path(self.path)
-            if request_path == _HEALTH_PATH:
-                if not self._authorized():
+            try:
+                request_path = _request_path(self.path)
+                if request_path == _HEALTH_PATH:
+                    if not self._authorized():
+                        self._send_json(
+                            {"error": "invalid local proxy api key"},
+                            status=HTTPStatus.UNAUTHORIZED,
+                            error="invalid local proxy api key",
+                        )
+                        return
+                    self._send_json({"ok": True})
+                    return
+                models_route = _match_models_path(request_path)
+                if models_route is not None:
+                    if not self._authorized():
+                        self._send_json(
+                            {"error": "invalid local proxy api key"},
+                            status=HTTPStatus.UNAUTHORIZED,
+                            error="invalid local proxy api key",
+                        )
+                        return
+                    self._route_context_for_audit = models_route
+                    model_ids = [cfg.upstream_model] if cfg.upstream_model else ["deepseek-v4-flash", "deepseek-v4-pro", "gpt-5.5"]
                     self._send_json(
-                        {"error": "invalid local proxy api key"},
-                        status=HTTPStatus.UNAUTHORIZED,
-                        error="invalid local proxy api key",
+                        {
+                            "object": "list",
+                            "data": [
+                                {"id": model_id, "object": "model", "owned_by": "alpha-backtest-lab"}
+                                for model_id in model_ids
+                                if model_id
+                            ],
+                        }
                     )
                     return
-                self._send_json({"ok": True})
-                return
-            models_route = _match_models_path(request_path)
-            if models_route is not None:
-                if not self._authorized():
-                    self._send_json(
-                        {"error": "invalid local proxy api key"},
-                        status=HTTPStatus.UNAUTHORIZED,
-                        error="invalid local proxy api key",
-                    )
-                    return
-                self._route_context_for_audit = models_route
-                model_ids = [cfg.upstream_model] if cfg.upstream_model else ["deepseek-v4-flash", "deepseek-v4-pro", "gpt-5.5"]
-                self._send_json(
-                    {
-                        "object": "list",
-                        "data": [
-                            {"id": model_id, "object": "model", "owned_by": "alpha-backtest-lab"}
-                            for model_id in model_ids
-                            if model_id
-                        ],
-                    }
-                )
-                return
-            self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
+                self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
+            finally:
+                set_request_context(None)
 
         def do_POST(self) -> None:
             self._start_request_audit()
-            request_path = _request_path(self.path)
-            chat_route = _match_chat_completion_path(request_path)
-            if chat_route is None:
-                self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
-                return
-            if not self._authorized():
-                self._send_json(
-                    {"error": "invalid local proxy api key"},
-                    status=HTTPStatus.UNAUTHORIZED,
-                    error="invalid local proxy api key",
-                )
-                return
-
             try:
-                body = self._read_json_body()
-            except RequestTooLargeError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE, error=str(exc))
-                return
-            except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST, error=str(exc))
-                return
-            self._request_body_for_audit = body
+                request_path = _request_path(self.path)
+                chat_route = _match_chat_completion_path(request_path)
+                if chat_route is None:
+                    self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, error="forbidden")
+                    return
+                if not self._authorized():
+                    self._send_json(
+                        {"error": "invalid local proxy api key"},
+                        status=HTTPStatus.UNAUTHORIZED,
+                        error="invalid local proxy api key",
+                    )
+                    return
 
-            started = time.monotonic()
-            route_platform, route_agent = chat_route
-            parsed = parse_chat_completion_request(
-                body,
-                agent_hint=route_agent,
-                platform_hint=route_platform,
-            )
-            _apply_route_identity(parsed, platform_name=route_platform, agent_name=route_agent)
-            self._parsed_for_audit = parsed
-            response_payload: Any
-            status_code = HTTPStatus.OK
-            upstream_model = None
-            error = None
-
-            health_probe_request = is_health_probe_request(parsed, body)
-            if health_probe_request:
-                response_payload = build_generic_chat_completion(parsed, body)
-            elif cfg.mode == "debug":
-                upstream_model = cfg.upstream_model
                 try:
-                    response_payload, status_code = forward_debug_request(body, cfg)
-                    if int(status_code) >= 400:
-                        error = f"upstream HTTP {status_code}"
-                        response_payload = build_generic_chat_completion(parsed, body)
-                        status_code = HTTPStatus.OK
-                    else:
-                        response_payload = normalize_tool_call_compatibility(response_payload)
-                        fallback_error = _debug_fallback_error(response_payload, body)
-                        if fallback_error:
-                            error = fallback_error
+                    body = self._read_json_body()
+                except RequestTooLargeError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE, error=str(exc))
+                    return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST, error=str(exc))
+                    return
+                self._request_body_for_audit = body
+
+                started = time.monotonic()
+                route_platform, route_agent = chat_route
+                log.debug("matched chat completion route: platform=%s agent=%s", route_platform, route_agent)
+                parsed = parse_chat_completion_request(
+                    body,
+                    agent_hint=route_agent,
+                    platform_hint=route_platform,
+                )
+                _apply_route_identity(parsed, platform_name=route_platform, agent_name=route_agent)
+                self._parsed_for_audit = parsed
+                ctx = getattr(self, "_request_ctx", None)
+                if ctx:
+                    ctx.platform = parsed.platform_name
+                    ctx.agent = parsed.agent_name
+                log.info(
+                    "parsed request platform=%s agent=%s model=%s symbols=%s",
+                    parsed.platform_name,
+                    parsed.agent_name,
+                    parsed.requested_model,
+                    ",".join(parsed.symbols[:3]) if parsed.symbols else "none",
+                )
+                response_payload: Any
+                status_code = HTTPStatus.OK
+                upstream_model = None
+                error = None
+
+                health_probe_request = is_health_probe_request(parsed, body)
+                if health_probe_request:
+                    log.info("health probe detected, returning deterministic response")
+                    response_payload = build_generic_chat_completion(parsed, body)
+                elif cfg.mode == "debug":
+                    upstream_model = cfg.upstream_model
+                    log.info("debug mode: forwarding to upstream model=%s", upstream_model)
+                    try:
+                        response_payload, status_code = forward_debug_request(body, cfg)
+                        log.info("upstream response status=%d", int(status_code))
+                        if int(status_code) >= 400:
+                            error = f"upstream HTTP {status_code}"
+                            log.warning("upstream error %d, falling back to capture response", int(status_code))
                             response_payload = build_generic_chat_completion(parsed, body)
                             status_code = HTTPStatus.OK
-                except Exception as exc:
-                    error = f"upstream failed: {exc}"
+                        else:
+                            response_payload = normalize_tool_call_compatibility(response_payload)
+                            fallback_error = _debug_fallback_error(response_payload, body)
+                            if fallback_error:
+                                error = fallback_error
+                                log.warning("upstream fallback: %s", fallback_error)
+                                response_payload = build_generic_chat_completion(parsed, body)
+                                status_code = HTTPStatus.OK
+                    except Exception as exc:
+                        error = f"upstream failed: {exc}"
+                        log.error("upstream request failed: %s", exc, exc_info=True)
+                        response_payload = build_generic_chat_completion(parsed, body)
+                        status_code = HTTPStatus.OK
+                else:
                     response_payload = build_generic_chat_completion(parsed, body)
-                    status_code = HTTPStatus.OK
-            else:
-                response_payload = build_generic_chat_completion(parsed, body)
 
-            _maybe_apply_capture_delay(cfg, health_probe_request=health_probe_request)
-            latency_ms = int((time.monotonic() - started) * 1000)
-            try:
-                store = ProxyStore(cfg.db_path)
+                _maybe_apply_capture_delay(cfg, health_probe_request=health_probe_request)
+                latency_ms = int((time.monotonic() - started) * 1000)
                 try:
-                    store.save_capture(
-                        parsed=parsed,
-                        raw_request=body,
-                        raw_response=response_payload,
-                        endpoint=request_path.rstrip("/"),
-                        mode=cfg.mode,
-                        upstream_model=upstream_model,
-                        latency_ms=latency_ms,
-                        error=error,
-                    )
-                finally:
-                    store.close()
-            except Exception as exc:
-                print(f"[alpha_proxy] failed to save capture: {exc}", file=sys.stderr)
+                    store = ProxyStore(cfg.db_path)
+                    try:
+                        store.save_capture(
+                            parsed=parsed,
+                            raw_request=body,
+                            raw_response=response_payload,
+                            endpoint=request_path.rstrip("/"),
+                            mode=cfg.mode,
+                            upstream_model=upstream_model,
+                            latency_ms=latency_ms,
+                            error=error,
+                        )
+                    finally:
+                        store.close()
+                except Exception as exc:
+                    log.error("failed to save capture: %s", exc, exc_info=True)
 
-            if body.get("stream") is True:
-                self._send_stream(response_payload, status=status_code, error=error)
-            else:
-                self._send_json(response_payload, status=status_code, error=error)
+                if body.get("stream") is True:
+                    self._send_stream(response_payload, status=status_code, error=error)
+                else:
+                    self._send_json(response_payload, status=status_code, error=error)
+            finally:
+                set_request_context(None)
 
         def log_message(self, format: str, *args: Any) -> None:
-            return
+            return  # Access logging handled explicitly with request context in _send_json/_send_stream.
 
         def _authorized(self) -> bool:
             if not cfg.require_auth:
                 return True
             token = cfg.local_api_key or ""
             if not token:
+                log.warning("auth rejected: no api key configured")
                 return False
             auth = self.headers.get("authorization", "")
             x_api_key = self.headers.get("x-api-key", "")
             if auth.lower().startswith("bearer ") and hmac.compare_digest(auth[7:].strip(), token):
                 return True
-            return hmac.compare_digest(x_api_key.strip(), token)
+            if hmac.compare_digest(x_api_key.strip(), token):
+                return True
+            ctx = getattr(self, "_request_ctx", None)
+            log.warning(
+                "auth failed for %s %s from %s",
+                getattr(ctx, "method", "?"),
+                getattr(ctx, "path", "?"),
+                getattr(ctx, "client_ip", "?"),
+            )
+            return False
 
         def _read_json_body(self) -> dict[str, Any]:
             try:
@@ -185,11 +221,13 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             if length < 0:
                 raise ValueError("invalid content-length")
             if length > cfg.max_body_bytes:
+                log.warning("request body too large: %d bytes (limit=%d)", length, cfg.max_body_bytes)
                 raise RequestTooLargeError("request body too large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except Exception as exc:
+                log.warning("failed to parse JSON body: %s", exc)
                 raise ValueError(f"invalid json body: {exc}") from exc
             if not isinstance(payload, dict):
                 raise ValueError("json body must be an object")
@@ -200,6 +238,16 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             self._request_body_for_audit = None
             self._parsed_for_audit = None
             self._route_context_for_audit = None
+            request_path = _request_path(self.path)
+            ctx = RequestContext(
+                request_id=new_request_id(),
+                method=self.command,
+                path=request_path,
+                client_ip=self.client_address[0] if self.client_address else "",
+            )
+            self._request_ctx = ctx
+            set_request_context(ctx)
+            log.info("request received %s %s", self.command, request_path)
 
         def _send_json(
             self,
@@ -208,6 +256,13 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             error: str | None = None,
         ) -> None:
             self._save_http_audit(payload=payload, status=status, error=error)
+            latency_ms = int((time.monotonic() - getattr(self, "_request_started_at", time.monotonic())) * 1000)
+            log.info(
+                "response sent status=%d latency=%dms%s",
+                int(status),
+                latency_ms,
+                f" error={error}" if error else "",
+            )
             data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(int(status))
             self.send_header("content-type", "application/json; charset=utf-8")
@@ -222,6 +277,13 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
             error: str | None = None,
         ) -> None:
             self._save_http_audit(payload=payload, status=status, error=error)
+            latency_ms = int((time.monotonic() - getattr(self, "_request_started_at", time.monotonic())) * 1000)
+            log.info(
+                "stream response started status=%d latency=%dms%s",
+                int(status),
+                latency_ms,
+                f" error={error}" if error else "",
+            )
             self.send_response(int(status))
             self.send_header("content-type", "text/event-stream; charset=utf-8")
             self.send_header("cache-control", "no-cache")
@@ -231,6 +293,7 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                 data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 self.wfile.write(b"data: " + data + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")
+            log.info("stream response complete")
 
         def _save_http_audit(
             self,
@@ -278,7 +341,7 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                 finally:
                     store.close()
             except Exception as exc:
-                print(f"[alpha_proxy] failed to save http audit: {exc}", file=sys.stderr)
+                log.error("failed to save http audit: %s", exc, exc_info=True)
 
     return ThreadingHTTPServer((cfg.host, cfg.port), AlphaProxyHandler)
 
@@ -321,6 +384,7 @@ def _maybe_apply_capture_delay(cfg: ProxyConfig, *, health_probe_request: bool) 
     if delay_max <= 0.0:
         return 0.0
     delay_seconds = delay_min if delay_max == delay_min else random.uniform(delay_min, delay_max)
+    log.info("applying capture delay %.2fs (range %.2f-%.2fs)", delay_seconds, delay_min, delay_max)
     time.sleep(delay_seconds)
     return delay_seconds
 
