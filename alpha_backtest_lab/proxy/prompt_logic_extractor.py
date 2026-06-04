@@ -22,6 +22,7 @@ DEFAULT_STRATEGY_NAMES = {
     "template": "模板",
     "proxy": "AI500 中风险偏好",
     "proxyv2": "AI500 高风险偏好",
+    "stocks": "美股",
 }
 
 
@@ -207,7 +208,7 @@ def _extract_strategy_parameters(row: sqlite3.Row) -> StrategyParameters:
     hard_stop = _extract_line_value(r"(?m)^-\s*Hard Stop[^:\n]*:\s*([^\n]+)", system_prompt)
 
     return StrategyParameters(
-        data_source="AI500",
+        data_source=_extract_data_source(combined, row["agent_name"]),
         symbols=_extract_symbols(row),
         excluded_coins=_extract_excluded_coins(combined),
         decision_cycle="15 min",
@@ -221,14 +222,40 @@ def _extract_strategy_parameters(row: sqlite3.Row) -> StrategyParameters:
     )
 
 
+def _extract_data_source(text: str, agent_name: str) -> str:
+    sources: list[str] = []
+    for match in re.finditer(r"\*\*Signal Sources\*\*:\s*([^\n]+)", text, flags=re.IGNORECASE):
+        source = match.group(1).strip()
+        if "AI500" in source.upper():
+            source = "AI500"
+        if source and source not in sources:
+            sources.append(source)
+    if sources:
+        return " / ".join(sources)
+    if agent_name.lower() != "stocks":
+        return "AI500"
+    return ""
+
+
 def _extract_symbols(row: sqlite3.Row) -> tuple[str, ...]:
     system_prompt = row["system_prompt"] or ""
+    user_prompt = row["user_prompt"] or ""
     match = re.search(r"通过实时监控\s+([^\n]+?)\s+的 AI500 指标数据", system_prompt)
     if match:
         symbols = tuple(part.strip() for part in re.split(r"[,，]", match.group(1)) if part.strip())
         if symbols:
             return symbols
-    return _parse_symbols(row["symbols_json"])
+
+    symbols = _parse_symbols(row["symbols_json"])
+    if symbols:
+        return symbols
+
+    market_symbols: list[str] = []
+    for match in re.finditer(r"(?m)^###\s+([A-Z][A-Z0-9]{1,30}(?:USDC|USDT)?)\s*$", user_prompt):
+        symbol = match.group(1)
+        if symbol not in market_symbols:
+            market_symbols.append(symbol)
+    return tuple(market_symbols)
 
 
 def _parse_symbols(symbols_json: str) -> tuple[str, ...]:
@@ -289,8 +316,12 @@ def _normalize_percent(value: str) -> str:
 
 
 def _extract_kline(user_prompt: str) -> str:
-    matches = re.findall(r"####\s+[A-Z0-9]+USDT\s*\(([^)]+)\)", user_prompt)
-    primary = matches[0] if matches else "15m"
+    matches = re.findall(r"####\s+[A-Z0-9]+(?:USDT|USDC)?\s*\(([^)]+)\)", user_prompt)
+    unique = []
+    for match in matches:
+        if match not in unique:
+            unique.append(match)
+    primary = " / ".join(unique) if unique else "15m"
     return f"{primary} (1m|5m|15m|1h|4h|1d)"
 
 
@@ -312,6 +343,8 @@ def _extract_statistical_data(user_prompt: str) -> tuple[str, ...]:
         stats.append("OI")
     if re.search(r"Netflow", user_prompt, flags=re.IGNORECASE):
         stats.append("Netflow")
+    if re.search(r"Funding Rates?", user_prompt, flags=re.IGNORECASE):
+        stats.append("Funding Rates")
     return tuple(stats)
 
 

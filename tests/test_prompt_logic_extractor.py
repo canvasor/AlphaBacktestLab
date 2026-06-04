@@ -265,6 +265,99 @@ class PromptLogicExtractorTest(unittest.TestCase):
         self.assertIn("### 5. Prompt Logic\n策略1 Prompt logic\n中风险偏好。", markdown)
         self.assertNotIn("仓位管理", markdown)
 
+    def test_extract_stocks_report_uses_stock_source_symbols_and_market_data(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "proxy.sqlite"
+            template_path = tmp / "template_prompt.txt"
+            template_path.write_text("模板 Prompt logic", encoding="utf-8")
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE proxy_llm_requests (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform_name TEXT NOT NULL,
+                        agent_name TEXT NOT NULL,
+                        endpoint TEXT NOT NULL,
+                        symbols_json TEXT NOT NULL,
+                        system_prompt TEXT,
+                        user_prompt TEXT,
+                        prompt_hash TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.executemany(
+                    """
+                    INSERT INTO proxy_llm_requests(
+                        platform_name, agent_name, endpoint, symbols_json, system_prompt, user_prompt, prompt_hash, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            "Nofx",
+                            "template",
+                            "/nofx/template/v1/chat/completions",
+                            "[]",
+                            "模板 Prompt logic\n\n## Risk Management Rules\n平台风控。",
+                            "",
+                            "hash-template",
+                            "2026-06-03T14:18:22+00:00",
+                        ),
+                        (
+                            "Nofx",
+                            "stocks",
+                            "/nofx/stocks/v1/chat/completions",
+                            "[]",
+                            (
+                                "# 你是一个专业的美股职业资产配置员\n"
+                                "止损严格设置20%  ,不设置止盈\n\n"
+                                "## Risk Management Rules\n\n"
+                                "- Max Altcoin Leverage: 10x\n"
+                                "- Max Account Leverage (net equity): 10x\n"
+                                "- Hard Stop (account circuit breaker): 20% — stop\n"
+                            ),
+                            (
+                                "### SNDKUSDC\n\n"
+                                "**Signal Sources**: hl_stocks\n\n"
+                                "#### SNDKUSDC (1h)\n\n"
+                                "#### SNDKUSDC (15m)\n\n"
+                                "#### Funding Rates\n\n"
+                                "### NVDAUSDC\n\n"
+                                "**Signal Sources**: hl_stocks\n\n"
+                                "#### NVDAUSDC (1h)\n"
+                            ),
+                            "hash-stocks",
+                            "2026-06-04T13:59:18+00:00",
+                        ),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            result = extract_latest_prompt_logic(
+                db_path=db_path,
+                template_path=template_path,
+                platform_name="nofx",
+                template_agent="template",
+                strategy_agents=["stocks"],
+            )[0]
+
+        markdown = render_strategy_markdown(result)
+
+        self.assertEqual("美股", result.strategy_name)
+        self.assertEqual("hl_stocks", result.parameters.data_source)
+        self.assertEqual(("SNDKUSDC", "NVDAUSDC"), result.parameters.symbols)
+        self.assertEqual("1h / 15m (1m|5m|15m|1h|4h|1d)", result.parameters.kline)
+        self.assertEqual(("Funding Rates",), result.parameters.statistical_data)
+        self.assertIn("## 美股", markdown)
+        self.assertIn("数据源：hl_stocks", markdown)
+        self.assertIn("候选币种：SNDKUSDC, NVDAUSDC", markdown)
+        self.assertIn("# 你是一个专业的美股职业资产配置员", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()
