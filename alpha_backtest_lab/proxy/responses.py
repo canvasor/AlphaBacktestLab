@@ -190,9 +190,6 @@ def _build_message(parsed: ParsedPrompt, request_body: dict[str, Any]) -> tuple[
     if is_health_probe_request(parsed, request_body):
         return ({"role": "assistant", "content": "OK"}, "stop")
 
-    if parsed.platform_name == "Nofx":
-        return _build_nofx_capture_message(parsed)
-
     tool_name = _find_safe_watch_tool(request_body)
     if tool_name:
         tool_calls = _watch_tool_calls(parsed, tool_name)
@@ -209,6 +206,9 @@ def _build_message(parsed: ParsedPrompt, request_body: dict[str, Any]) -> tuple[
             },
             "function_call",
         )
+
+    if parsed.platform_name == "Nofx":
+        return _build_nofx_capture_message(parsed)
 
     if (request_body.get("response_format") or {}).get("type") == "json_object":
         return (
@@ -243,7 +243,7 @@ def _build_nofx_capture_message(parsed: ParsedPrompt) -> tuple[dict[str, Any], s
 def _extract_nofx_position_symbols(prompt: str) -> list[str]:
     symbols: list[str] = []
     seen: set[str] = set()
-    for match in re.finditer(r"(?m)^\s*\d+\.\s+([A-Z0-9]{2,30}USDT)\s+(?:LONG|SHORT)\b", prompt or ""):
+    for match in re.finditer(r"(?m)^\s*\d+\.\s+([A-Z0-9]{2,30}(?:USDT|USDC))\s+(?:LONG|SHORT)\b", prompt or ""):
         symbol = match.group(1)
         if symbol in seen:
             continue

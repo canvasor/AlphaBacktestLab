@@ -116,6 +116,33 @@ class AlphaProxyParserTest(unittest.TestCase):
         self.assertEqual(parsed.agent_name, "Kronos")
         self.assertEqual(parsed.symbols, ["HYPEUSDT", "ZECUSDT"])
 
+    def test_extracts_usdc_stock_symbols_from_market_data_sections(self):
+        parsed = parse_chat_completion_request(
+            {
+                "model": "deepseek-v4-flash",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "## Market Data\n\n"
+                            "### SNDKUSDC\n\n"
+                            "#### SNDKUSDC (1h)\n"
+                            "| Time | Open | High | Low | Close | Volume |\n\n"
+                            "### NVDAUSDC\n\n"
+                            "#### NVDAUSDC (15m)\n"
+                            "| Time | Open | High | Low | Close | Volume |\n"
+                        ),
+                    }
+                ],
+            },
+            platform_hint="nofx",
+            agent_hint="stocks",
+        )
+
+        self.assertEqual(parsed.platform_name, "Nofx")
+        self.assertEqual(parsed.agent_name, "stocks")
+        self.assertEqual(parsed.symbols, ["NVDAUSDC", "SNDKUSDC"])
+
 
 if __name__ == "__main__":
     unittest.main()

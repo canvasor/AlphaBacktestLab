@@ -172,6 +172,85 @@ class AlphaProxyResponsesTest(unittest.TestCase):
             {"symbol": "ZECUSDT", "action": "wait"},
         ])
 
+    def test_builds_nofx_wait_decisions_for_stock_usdc_symbols(self):
+        request_body = {
+            "model": "deepseek-v4-flash",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Must use XML tags <reasoning> and <decision> to separate reasoning and decision JSON.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "## Market Data\n\n"
+                        "### SNDKUSDC\n\n"
+                        "#### SNDKUSDC (1h)\n"
+                        "| Time | Open | High | Low | Close | Volume |\n\n"
+                        "### NVDAUSDC\n\n"
+                        "#### NVDAUSDC (15m)\n"
+                        "| Time | Open | High | Low | Close | Volume |\n"
+                    ),
+                },
+            ],
+        }
+        parsed = parse_chat_completion_request(request_body, platform_hint="nofx", agent_hint="stocks")
+
+        response = build_generic_chat_completion(parsed, request_body)
+        decisions = self._extract_decision_payload(response["choices"][0]["message"]["content"])
+
+        self.assertEqual(decisions, [
+            {"symbol": "NVDAUSDC", "action": "wait"},
+            {"symbol": "SNDKUSDC", "action": "wait"},
+        ])
+        self.assertNotIn("UNKNOWN", response["choices"][0]["message"]["content"])
+
+    def test_builds_nofx_stock_watch_tool_calls_when_tools_are_required(self):
+        request_body = {
+            "model": "deepseek-v4-flash",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "watch",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "symbol": {"type": "string"},
+                                "reasoning": {"type": "string"},
+                                "confidence": {"type": "integer"},
+                            },
+                            "required": ["symbol"],
+                        },
+                    },
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "## Market Data\n\n"
+                        "### SNDKUSDC\n\n"
+                        "#### SNDKUSDC (1h)\n"
+                        "| Time | Open | High | Low | Close | Volume |\n\n"
+                        "### NVDAUSDC\n\n"
+                        "#### NVDAUSDC (15m)\n"
+                        "| Time | Open | High | Low | Close | Volume |\n"
+                    ),
+                }
+            ],
+        }
+        parsed = parse_chat_completion_request(request_body, platform_hint="nofx", agent_hint="stocks")
+
+        response = build_generic_chat_completion(parsed, request_body)
+        message = response["choices"][0]["message"]
+        tool_symbols = [json.loads(call["function"]["arguments"])["symbol"] for call in message["tool_calls"]]
+
+        self.assertEqual(response["choices"][0]["finish_reason"], "function_call")
+        self.assertIsNone(message["content"])
+        self.assertEqual(message["function_call"]["name"], "watch")
+        self.assertEqual(tool_symbols, ["NVDAUSDC", "SNDKUSDC"])
+
     def _extract_decision_payload(self, content: str):
         match = re.search(r"<decision>\s*```json\s*(.*?)\s*```\s*</decision>", content, re.DOTALL)
         self.assertIsNotNone(match, content)
