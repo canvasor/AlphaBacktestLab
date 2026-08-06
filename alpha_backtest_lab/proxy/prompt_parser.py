@@ -177,7 +177,7 @@ def _clean_agent_name(value: Any) -> Optional[str]:
 
 
 def _extract_market_timestamp(text: str) -> Optional[str]:
-    match = re.search(r"(?im)^\s*\*{0,2}Timestamp\*{0,2}\s*[:：]\s*(.+?)\s*$", text or "")
+    match = re.search(r"(?im)^\s*\*{0,2}(?:Timestamp|Time)\*{0,2}\s*[:：]\s*(.+?)(?:\s+\|\s+.*)?\s*$", text or "")
     if not match:
         return None
     raw = match.group(1).strip()

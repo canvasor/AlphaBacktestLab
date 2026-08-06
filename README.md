@@ -25,15 +25,21 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - `debug` 模式通过 `LLM_API_KEY`、`LLM_API_BASE`、`LLM_MODEL` 透传到上游 LLM，用于协议调试。
 - 公网部署可通过 `ALPHA_PROXY_API_KEY` 鉴权。
 - 支持 `30007` 端口的后台 start/status/stop 脚本。
+- NOFX 大 prompt 的只读分批解析、完成 K 线去重和数据质量审计。
+- NOFX 多周期代码策略、下一根开盘成交、费用/滑点和 70/30 时间切分回测。
+- NOFX capture 响应回放及 OpenAI 兼容模型的受控回放、缓存和决策 schema 校验。
 
 暂未实现：
 
-- 代码策略回测引擎。
-- LLM 回放/回测引擎。
 - nofx 策略 JSON 导入和本地执行。
+- 带模拟持仓回写的 stateful LLM counterfactual 回测。
 - 基于回测参数的实盘信号生成。
 
 这些后续工作在 [docs/roadmap.md](docs/roadmap.md) 中说明，应在采集到足够真实样本后再展开。
+
+
+NOFX 当前数据事实、无未来函数约束、回测命令和上线门槛见
+[docs/nofx-strategy-backtest-development-guide.md](docs/nofx-strategy-backtest-development-guide.md)。
 
 ## 接口约定
 

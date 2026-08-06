@@ -5,6 +5,20 @@ from alpha_backtest_lab.proxy.prompt_parser import parse_chat_completion_request
 
 
 class AlphaProxyParserTest(unittest.TestCase):
+    def test_extracts_nofx_time_header_as_market_timestamp(self):
+        parsed = parse_chat_completion_request(
+            {
+                "model": "deepseek-v4-flash",
+                "messages": [
+                    {"role": "user", "content": "Time: 2026-07-17 12:56:43 UTC | Period: #2"}
+                ],
+            },
+            platform_hint="nofx",
+            agent_hint="kronos",
+        )
+
+        self.assertEqual("2026-07-17T12:56:43Z", parsed.market_timestamp)
+
     def test_keeps_model_separate_from_agent_and_extracts_market_prompt_metadata(self):
         body = {
             "model": "deepseek-v4-flash",

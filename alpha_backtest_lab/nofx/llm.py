@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Protocol
+
+import requests
+
+from .models import NofxRequest, NofxSnapshot
+from .parser import NofxPromptError, parse_nofx_prompt
+from .strategy import EntrySignal
+
+
+ALLOWED_ACTIONS = {"open_long", "open_short", "close_long", "close_short", "hold", "wait"}
+_DECISION_RE = re.compile(r"<decision>\s*(.*?)\s*</decision>", re.IGNORECASE | re.DOTALL)
+
+
+class LlmDecisionError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class ProviderResult:
+    content: str
+    usage: dict[str, Any] = field(default_factory=dict)
+    cached: bool = False
+
+
+@dataclass(frozen=True)
+class ValidatedDecision:
+    symbol: str
+    action: str
+    confidence: float | None = None
+    leverage: float | None = None
+    position_size_usd: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    risk_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class LlmReplayResult:
+    stats: dict[str, Any]
+    entry_signals: tuple[EntrySignal, ...]
+    errors: tuple[dict[str, Any], ...]
+
+
+class ReplayProvider(Protocol):
+    name: str
+
+    def complete(self, request: NofxRequest) -> ProviderResult:
+        ...
+
+
+class CapturedResponseProvider:
+    name = "captured"
+
+    def complete(self, request: NofxRequest) -> ProviderResult:
+        if not request.raw_response_json:
+            raise LlmDecisionError("captured response is missing")
+        return ProviderResult(content=extract_chat_content(request.raw_response_json))
+
+
+class OpenAICompatibleProvider:
+    name = "openai-compatible"
+
+    def __init__(
+        self,
+        *,
+        api_base: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: float = 120.0,
+        strategy_suffix: str = "",
+        cache: "ReplayCache | None" = None,
+        delay_seconds: float = 0.0,
+    ) -> None:
+        if not api_base or not api_key or not model:
+            raise ValueError("api_base, api_key, and model are required")
+        self.api_base = api_base.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+        self.strategy_suffix = strategy_suffix.strip()
+        self.cache = cache
+        self.delay_seconds = max(delay_seconds, 0.0)
+
+    def complete(self, request: NofxRequest) -> ProviderResult:
+        cache_key = hashlib.sha256(
+            f"{request.prompt_hash}\0{self.model}\0{self.strategy_suffix}".encode("utf-8")
+        ).hexdigest()
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if cached:
+                return ProviderResult(content=cached[0], usage=cached[1], cached=True)
+
+        system_prompt = request.system_prompt
+        if self.strategy_suffix:
+            system_prompt = f"{system_prompt}\n\n{self.strategy_suffix}".strip()
+        response = requests.post(
+            f"{self.api_base}/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": request.user_prompt},
+                ],
+                "stream": False,
+                "temperature": 0,
+            },
+            timeout=self.timeout_seconds,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        content = extract_chat_content(payload)
+        usage = payload.get("usage") if isinstance(payload, dict) else {}
+        usage = usage if isinstance(usage, dict) else {}
+        if self.cache:
+            self.cache.put(cache_key, content, usage)
+        if self.delay_seconds:
+            time.sleep(self.delay_seconds)
+        return ProviderResult(content=content, usage=usage)
+
+
+class ReplayCache:
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS llm_replay_cache (
+                cache_key TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                usage_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+
+    def get(self, cache_key: str) -> tuple[str, dict[str, Any]] | None:
+        row = self.conn.execute(
+            "SELECT content, usage_json FROM llm_replay_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            usage = json.loads(row[1])
+        except json.JSONDecodeError:
+            usage = {}
+        return str(row[0]), usage if isinstance(usage, dict) else {}
+
+    def put(self, cache_key: str, content: str, usage: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO llm_replay_cache(cache_key, content, usage_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                cache_key,
+                content,
+                json.dumps(usage, ensure_ascii=False, separators=(",", ":")),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+def extract_chat_content(payload: str | dict[str, Any]) -> str:
+    if isinstance(payload, str):
+        try:
+            value = json.loads(payload)
+        except json.JSONDecodeError:
+            return payload
+    else:
+        value = payload
+    try:
+        content = value["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LlmDecisionError("response does not contain choices[0].message.content") from exc
+    if not isinstance(content, str) or not content.strip():
+        raise LlmDecisionError("response content is empty")
+    return content
+
+
+def parse_decisions(content: str) -> list[dict[str, Any]]:
+    match = _DECISION_RE.search(content or "")
+    if not match:
+        raise LlmDecisionError("missing <decision> block")
+    block = match.group(1).strip()
+    block = re.sub(r"^```(?:json)?\s*", "", block, flags=re.IGNORECASE)
+    block = re.sub(r"\s*```$", "", block)
+    start = block.find("[")
+    end = block.rfind("]")
+    if start < 0 or end < start:
+        raise LlmDecisionError("decision block does not contain a JSON array")
+    try:
+        value = json.loads(block[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise LlmDecisionError(f"decision JSON is invalid: {exc.msg}") from exc
+    if not isinstance(value, list):
+        raise LlmDecisionError("decision JSON must be an array")
+    if not all(isinstance(item, dict) for item in value):
+        raise LlmDecisionError("every decision must be an object")
+    return value
+
+
+def validate_decisions(
+    decisions: list[dict[str, Any]], snapshot: NofxSnapshot
+) -> tuple[list[ValidatedDecision], list[str]]:
+    valid: list[ValidatedDecision] = []
+    errors: list[str] = []
+    open_count = 0
+    for index, raw in enumerate(decisions):
+        symbol = str(raw.get("symbol") or "").upper().strip()
+        action = str(raw.get("action") or "").lower().strip()
+        prefix = f"decision[{index}]"
+        if action not in ALLOWED_ACTIONS:
+            errors.append(f"{prefix}: unsupported action {action!r}")
+            continue
+        if symbol not in snapshot.symbols:
+            errors.append(f"{prefix}: symbol {symbol!r} is not in the captured candidate set")
+            continue
+        decision = ValidatedDecision(
+            symbol=symbol,
+            action=action,
+            confidence=_number(raw.get("confidence")),
+            leverage=_number(raw.get("leverage")),
+            position_size_usd=_number(raw.get("position_size_usd")),
+            stop_loss=_number(raw.get("stop_loss")),
+            take_profit=_number(raw.get("take_profit")),
+            risk_usd=_number(raw.get("risk_usd")),
+        )
+        if action.startswith("open_"):
+            open_count += 1
+            errors.extend(_validate_open(prefix, decision, snapshot))
+        valid.append(decision)
+    if open_count > 1:
+        errors.append("at most one open decision is allowed per request")
+    if errors:
+        return [], errors
+    return valid, []
+
+
+def replay_requests(requests: Iterable[NofxRequest], provider: ReplayProvider) -> LlmReplayResult:
+    counters: Counter[str] = Counter()
+    action_counts: Counter[str] = Counter()
+    errors: list[dict[str, Any]] = []
+    entry_signals: list[EntrySignal] = []
+    token_usage: Counter[str] = Counter()
+    for request in requests:
+        counters["requests_seen"] += 1
+        try:
+            snapshot = parse_nofx_prompt(request)
+            counters["requests_parsed"] += 1
+            result = provider.complete(request)
+            counters["cache_hits" if result.cached else "provider_calls"] += 1
+            for key, value in result.usage.items():
+                if isinstance(value, (int, float)):
+                    token_usage[key] += value
+            raw_decisions = parse_decisions(result.content)
+            decisions, validation_errors = validate_decisions(raw_decisions, snapshot)
+            if validation_errors:
+                raise LlmDecisionError("; ".join(validation_errors))
+            counters["valid_responses"] += 1
+            for decision in decisions:
+                action_counts[decision.action] += 1
+                signal = _entry_signal(decision, snapshot, request.created_at)
+                if signal:
+                    entry_signals.append(signal)
+        except (LlmDecisionError, NofxPromptError, requests.RequestException) as exc:
+            counters["invalid_responses"] += 1
+            if len(errors) < 20:
+                errors.append({"request_id": request.id, "created_at": request.created_at.isoformat(), "error": str(exc)})
+
+    stats: dict[str, Any] = dict(counters)
+    stats["provider"] = provider.name
+    stats["actions"] = dict(sorted(action_counts.items()))
+    stats["usage"] = dict(token_usage)
+    stats["entry_signal_count"] = len(entry_signals)
+    return LlmReplayResult(
+        stats=stats,
+        entry_signals=tuple(sorted(entry_signals, key=lambda signal: (signal.signal_at, signal.symbol))),
+        errors=tuple(errors),
+    )
+
+
+def _validate_open(prefix: str, decision: ValidatedDecision, snapshot: NofxSnapshot) -> list[str]:
+    errors: list[str] = []
+    required = {
+        "confidence": decision.confidence,
+        "leverage": decision.leverage,
+        "position_size_usd": decision.position_size_usd,
+        "stop_loss": decision.stop_loss,
+        "take_profit": decision.take_profit,
+        "risk_usd": decision.risk_usd,
+    }
+    missing = [key for key, value in required.items() if value is None]
+    if missing:
+        return [f"{prefix}: missing numeric fields {', '.join(missing)}"]
+    assert all(value is not None for value in required.values())
+    if decision.confidence < 84:
+        errors.append(f"{prefix}: confidence must be >= 84")
+    if not 0 < decision.leverage <= 2:
+        errors.append(f"{prefix}: leverage must be in (0, 2]")
+    if decision.position_size_usd <= 0:
+        errors.append(f"{prefix}: position_size_usd must be positive")
+    if snapshot.account_equity and decision.position_size_usd > snapshot.account_equity * 0.5 + 1e-9:
+        errors.append(f"{prefix}: position_size_usd exceeds 50% of captured equity")
+    market = snapshot.symbols[decision.symbol]
+    price = market.current_price
+    if not price or price <= 0:
+        errors.append(f"{prefix}: current market price is unavailable")
+        return errors
+    if decision.action == "open_long":
+        risk = price - decision.stop_loss
+        reward = decision.take_profit - price
+    else:
+        risk = decision.stop_loss - price
+        reward = price - decision.take_profit
+    if risk <= 0 or reward <= 0:
+        errors.append(f"{prefix}: stop_loss/take_profit are on the wrong side of current price")
+    elif reward / risk < 3.0:
+        errors.append(f"{prefix}: reward/risk must be >= 3.0")
+    return errors
+
+
+def _entry_signal(
+    decision: ValidatedDecision,
+    snapshot: NofxSnapshot,
+    signal_at: datetime,
+) -> EntrySignal | None:
+    if decision.action not in {"open_long", "open_short"}:
+        return None
+    market = snapshot.symbols[decision.symbol]
+    price = market.current_price
+    if not price or decision.stop_loss is None or decision.take_profit is None:
+        return None
+    stop_distance = abs(price - decision.stop_loss)
+    reward_distance = abs(decision.take_profit - price)
+    notional_fraction = (
+        decision.position_size_usd / snapshot.account_equity
+        if decision.position_size_usd is not None and snapshot.account_equity
+        else None
+    )
+    frame = market.timeframes.get("15m")
+    atr = None
+    if frame:
+        raw_atr = frame.indicators.get("atr14")
+        if isinstance(raw_atr, float):
+            atr = raw_atr
+    return EntrySignal(
+        signal_at=signal_at,
+        symbol=decision.symbol,
+        side="long" if decision.action == "open_long" else "short",
+        reference_price=price,
+        atr=atr or max(stop_distance / 1.2, price * 0.0025),
+        score=decision.confidence or 84.0,
+        reason=f"validated LLM {decision.action}",
+        stop_distance_fraction=stop_distance / price,
+        reward_risk=reward_distance / stop_distance,
+        notional_fraction=notional_fraction,
+    )
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and abs(number) != float("inf") else None
