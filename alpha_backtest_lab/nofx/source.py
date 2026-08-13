@@ -39,14 +39,14 @@ class NofxRequestSource:
             return
         conn = self._connect()
         yielded = 0
-        offset = 0
+        after: tuple[str, int] | None = None
         try:
             while limit is None or yielded < limit:
                 wanted = min(self.batch_size, limit - yielded) if limit is not None else self.batch_size
-                ids = self._fetch_id_batch(conn, start=start, end=end, limit=wanted, offset=offset)
+                ids = self._fetch_id_batch(conn, start=start, end=end, limit=wanted, after=after)
                 if not ids:
                     break
-                offset += len(ids)
+                after = (ids[-1][1], ids[-1][0])
                 rows = self._fetch_rows(
                     conn,
                     [row[0] for row in ids],
@@ -85,6 +85,18 @@ class NofxRequestSource:
         finally:
             conn.close()
 
+    def timestamp_at_fraction(self, fraction: float) -> str | None:
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError("fraction must be between 0 and 1")
+        coverage = self.coverage()
+        first_raw = coverage.get("first_created_at")
+        last_raw = coverage.get("last_created_at")
+        if not first_raw or not last_raw:
+            return None
+        first = _parse_datetime(str(first_raw))
+        last = _parse_datetime(str(last_raw))
+        return (first + (last - first) * fraction).isoformat()
+
     def _connect(self) -> sqlite3.Connection:
         uri = f"file:{self.db_path.resolve()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=30)
@@ -101,7 +113,7 @@ class NofxRequestSource:
         start: str | None,
         end: str | None,
         limit: int,
-        offset: int,
+        after: tuple[str, int] | None,
     ) -> list[tuple[int, str]]:
         clauses = ["platform_name = ?", "agent_name = ?"]
         params: list[object] = [self.platform_name, self.agent_name]
@@ -111,13 +123,16 @@ class NofxRequestSource:
         if end:
             clauses.append("created_at < ?")
             params.append(end)
-        params.extend((limit, offset))
+        if after:
+            clauses.append("(created_at > ? OR (created_at = ? AND id > ?))")
+            params.extend((after[0], after[0], after[1]))
+        params.append(limit)
         sql = f"""
             SELECT id, created_at
             FROM proxy_llm_requests INDEXED BY idx_proxy_llm_agent_time
             WHERE {' AND '.join(clauses)}
-            ORDER BY platform_name, agent_name, created_at
-            LIMIT ? OFFSET ?
+            ORDER BY platform_name, agent_name, created_at, id
+            LIMIT ?
         """
         return [(int(row[0]), str(row[1])) for row in conn.execute(sql, params)]
 

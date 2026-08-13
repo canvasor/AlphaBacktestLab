@@ -1,16 +1,29 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
+import requests
+
+from alpha_backtest_lab.nofx.account import AccountConfig, SimulatedAccount
+from alpha_backtest_lab.nofx.counterfactual import LlmPolicy, ProviderCallBudgetExceeded
 from alpha_backtest_lab.nofx.llm import (
     LlmDecisionError,
+    OpenAICompatibleProvider,
+    ReplayCache,
     extract_chat_content,
     parse_decisions,
     validate_decisions,
 )
-from tests.test_nofx_parser import SAMPLE_PROMPT, request_with_prompt
 from alpha_backtest_lab.nofx.parser import parse_nofx_prompt
+from alpha_backtest_lab.nofx.prompt import inject_account_state
+from alpha_backtest_lab.nofx.timeline import RollingMarketState
+from tests.test_nofx_parser import SAMPLE_PROMPT, request_with_prompt
 
 
 class NofxLlmTest(unittest.TestCase):
@@ -44,6 +57,106 @@ class NofxLlmTest(unittest.TestCase):
 
         self.assertEqual([], valid)
         self.assertTrue(any("reward/risk" in error for error in errors))
+
+    def test_rejects_non_positive_risk_budget(self):
+        snapshot = parse_nofx_prompt(request_with_prompt(SAMPLE_PROMPT))
+        decisions = [
+            {
+                "symbol": "HYPEUSDT",
+                "action": "open_long",
+                "confidence": 90,
+                "leverage": 2,
+                "position_size_usd": 9,
+                "stop_loss": 58,
+                "take_profit": 63,
+                "risk_usd": 0,
+            }
+        ]
+
+        valid, errors = validate_decisions(decisions, snapshot)
+
+        self.assertEqual([], valid)
+        self.assertTrue(any("risk_usd must be positive" in error for error in errors))
+
+    def test_empty_response_is_cached_and_consumes_logical_call_budget(self):
+        payload = {
+            "choices": [{"message": {"content": "", "reasoning_content": "unfinished reasoning"}, "finish_reason": "length"}],
+            "usage": {"total_tokens": 100},
+        }
+
+        class Response:
+            status_code = 200
+
+            @staticmethod
+            def raise_for_status():
+                return None
+
+            @staticmethod
+            def json():
+                return payload
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ReplayCache(Path(directory) / "cache.sqlite")
+            provider = OpenAICompatibleProvider(
+                api_base="https://example.test",
+                api_key="secret",
+                model="model",
+                cache=cache,
+            )
+            policy = LlmPolicy(provider, max_provider_calls=1)
+            first = request_with_prompt(SAMPLE_PROMPT, 1)
+            second = replace(first, id=2, user_prompt=SAMPLE_PROMPT.replace("12:56:43", "12:57:43"))
+            snapshot = parse_nofx_prompt(first)
+            account = SimulatedAccount(AccountConfig()).snapshot(
+                datetime(2026, 7, 17, 13, 1, tzinfo=timezone.utc)
+            )
+            with patch("alpha_backtest_lab.nofx.llm.requests.post", return_value=Response()) as post:
+                policy.decide(first, snapshot, account, RollingMarketState())
+                with self.assertRaises(ProviderCallBudgetExceeded):
+                    policy.decide(second, parse_nofx_prompt(second), account, RollingMarketState())
+                cached = provider.complete(
+                    replace(
+                        first,
+                        user_prompt=inject_account_state(first.user_prompt, account),
+                    )
+                )
+            cache.close()
+
+        self.assertEqual(1, provider.logical_calls)
+        self.assertEqual(1, provider.network_calls)
+        self.assertTrue(cached.cached)
+        self.assertEqual("unfinished reasoning", cached.content)
+        self.assertEqual(1, post.call_count)
+        self.assertEqual(1, policy.stats()["provider_calls"])
+
+    def test_retry_cannot_exceed_http_call_budget(self):
+        class Response:
+            status_code = 500
+
+            @staticmethod
+            def raise_for_status():
+                raise requests.HTTPError("server error")
+
+        provider = OpenAICompatibleProvider(
+            api_base="https://example.test",
+            api_key="secret",
+            model="model",
+            max_retries=2,
+        )
+        policy = LlmPolicy(provider, max_provider_calls=1)
+        request = request_with_prompt(SAMPLE_PROMPT, 1)
+        snapshot = parse_nofx_prompt(request)
+        account = SimulatedAccount(AccountConfig()).snapshot(
+            datetime(2026, 7, 17, 13, 1, tzinfo=timezone.utc)
+        )
+
+        with patch("alpha_backtest_lab.nofx.llm.requests.post", return_value=Response()) as post:
+            with self.assertRaises(ProviderCallBudgetExceeded):
+                policy.decide(request, snapshot, account, RollingMarketState())
+
+        self.assertEqual(1, provider.logical_calls)
+        self.assertEqual(1, provider.network_calls)
+        self.assertEqual(1, post.call_count)
 
 
 if __name__ == "__main__":

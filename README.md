@@ -28,11 +28,11 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - NOFX 大 prompt 的只读分批解析、完成 K 线去重和数据质量审计。
 - NOFX 多周期代码策略、下一根开盘成交、费用/滑点和 70/30 时间切分回测。
 - NOFX capture 响应回放及 OpenAI 兼容模型的受控回放、缓存和决策 schema 校验。
+- NOFX 状态化模拟账户、账户/持仓反事实注入、代码与 LLM 共时间线比较及部署门槛。
 
 暂未实现：
 
 - nofx 策略 JSON 导入和本地执行。
-- 带模拟持仓回写的 stateful LLM counterfactual 回测。
 - 基于回测参数的实盘信号生成。
 
 这些后续工作在 [docs/roadmap.md](docs/roadmap.md) 中说明，应在采集到足够真实样本后再展开。
@@ -40,6 +40,17 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 
 NOFX 当前数据事实、无未来函数约束、回测命令和上线门槛见
 [docs/nofx-strategy-backtest-development-guide.md](docs/nofx-strategy-backtest-development-guide.md)。
+
+统一反事实回测入口：
+
+```bash
+.venv/bin/python scripts/run_nofx_counterfactual.py \
+  --mode code \
+  --window out-of-sample \
+  --output /tmp/nofx_counterfactual_code_oos.json
+```
+
+`--mode compare --provider openai` 会自动读取项目根目录 `.env`，但真实调用还必须显式增加 `--execute-llm` 和 `--max-provider-calls`。
 
 ## 接口约定
 

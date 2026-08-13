@@ -54,6 +54,8 @@ nofx 适配：
 
 ## 阶段 3：代码策略回测
 
+状态：NOFX 只读回测、模拟账户、时间切分和部署门槛已实现；跨策略持久化参数模型仍待实现。
+
 代码策略应通过配置声明参数，而不是隐式常量。回测任务应：
 
 1. 加载策略定义和参数 schema。
@@ -67,6 +69,8 @@ nofx 适配：
 
 ## 阶段 4：LLM 回放/回测
 
+状态：NOFX stateful counterfactual replay 已实现；Vergex 回测和统一运行记录持久化仍待实现。
+
 LLM 回测应使用已采集的平台 prompt，针对 prompt 模板和模型配置做回放。
 
 Vergex 路径：
@@ -79,9 +83,11 @@ Vergex 路径：
 
 nofx 路径：
 
-- 从 `~/nofx/strategies/*.json` 加载策略 JSON。
-- 将策略 JSON 转为 LLM prompt/config 记录。
-- 通过同一校验管线回放 nofx 风格行情快照。
+- 从只读采集库分批重放 nofx 风格行情快照。
+- 将独立模拟账户和持仓注入每个后续 prompt，并 fail closed 校验替换位置。
+- 使用同一 15m 撮合、费用、滑点和风控引擎比较代码与 LLM 模式。
+- 通过 HTTP 调用硬预算、`0600` SQLite 缓存和 token 统计控制真实模型成本。
+- 后续再从 `~/nofx/strategies/*.json` 导入外部策略定义并持久化运行元数据。
 
 ## 阶段 5：实盘信号模式
 

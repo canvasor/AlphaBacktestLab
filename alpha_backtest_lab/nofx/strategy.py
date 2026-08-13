@@ -60,13 +60,23 @@ class NofxTrendStrategy:
         feature_sets: dict[tuple[str, str], tuple[BarFeatures, ...]] = {
             key: build_features(candles) for key, candles in dataset.candles.items()
         }
+        return self.generate_signals_from_features(feature_sets, start=start, end=end)
+
+    def generate_signals_from_features(
+        self,
+        feature_sets: dict[tuple[str, str], tuple[BarFeatures, ...]],
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> tuple[EntrySignal, ...]:
         higher_indexes = {
             key: _FeatureIndex(features)
             for key, features in feature_sets.items()
             if key[1] in {"30m", "1h", "4h"}
         }
         signals: list[EntrySignal] = []
-        for symbol in dataset.symbols:
+        symbols = sorted({key[0] for key in feature_sets})
+        for symbol in symbols:
             for current in feature_sets.get((symbol, "15m"), ()):
                 signal_at = current.candle.observed_at
                 if signal_at - current.candle.close_time > timedelta(minutes=self.config.max_signal_delay_minutes):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -13,6 +14,7 @@ from typing import Any, Iterable, Protocol
 
 import requests
 
+from .account import AccountSnapshot, OrderIntent
 from .models import NofxRequest, NofxSnapshot
 from .parser import NofxPromptError, parse_nofx_prompt
 from .strategy import EntrySignal
@@ -23,6 +25,10 @@ _DECISION_RE = re.compile(r"<decision>\s*(.*?)\s*</decision>", re.IGNORECASE | r
 
 
 class LlmDecisionError(ValueError):
+    pass
+
+
+class LlmProviderCallBudgetExceeded(RuntimeError):
     pass
 
 
@@ -81,6 +87,9 @@ class OpenAICompatibleProvider:
         strategy_suffix: str = "",
         cache: "ReplayCache | None" = None,
         delay_seconds: float = 0.0,
+        max_output_tokens: int = 4096,
+        max_retries: int = 2,
+        max_network_calls: int | None = None,
     ) -> None:
         if not api_base or not api_key or not model:
             raise ValueError("api_base, api_key, and model are required")
@@ -91,49 +100,115 @@ class OpenAICompatibleProvider:
         self.strategy_suffix = strategy_suffix.strip()
         self.cache = cache
         self.delay_seconds = max(delay_seconds, 0.0)
+        self.max_output_tokens = max(1, max_output_tokens)
+        self.max_retries = max(0, max_retries)
+        if max_network_calls is not None and max_network_calls < 0:
+            raise ValueError("max_network_calls cannot be negative")
+        self.max_network_calls = max_network_calls
+        self.logical_calls = 0
+        self.network_calls = 0
 
     def complete(self, request: NofxRequest) -> ProviderResult:
-        cache_key = hashlib.sha256(
-            f"{request.prompt_hash}\0{self.model}\0{self.strategy_suffix}".encode("utf-8")
-        ).hexdigest()
+        cache_key = self.cache_key(request)
         if self.cache:
             cached = self.cache.get(cache_key)
             if cached:
                 return ProviderResult(content=cached[0], usage=cached[1], cached=True)
 
+        self.logical_calls += 1
         system_prompt = request.system_prompt
         if self.strategy_suffix:
             system_prompt = f"{system_prompt}\n\n{self.strategy_suffix}".strip()
-        response = requests.post(
-            f"{self.api_base}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": request.user_prompt},
-                ],
-                "stream": False,
-                "temperature": 0,
-            },
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
+        response = None
+        for attempt in range(self.max_retries + 1):
+            if self.max_network_calls is not None and self.network_calls >= self.max_network_calls:
+                raise LlmProviderCallBudgetExceeded(
+                    f"provider call budget exhausted after {self.max_network_calls} HTTP attempts"
+                )
+            self.network_calls += 1
+            try:
+                response = requests.post(
+                    f"{self.api_base}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": request.user_prompt},
+                        ],
+                        "stream": False,
+                        "temperature": 0,
+                        "max_tokens": self.max_output_tokens,
+                    },
+                    timeout=self.timeout_seconds,
+                )
+                if response.status_code != 429 and response.status_code < 500:
+                    response.raise_for_status()
+                    break
+                response.raise_for_status()
+            except requests.RequestException:
+                if attempt >= self.max_retries:
+                    raise
+                time.sleep(min(2**attempt, 4))
+        assert response is not None
         payload = response.json()
-        content = extract_chat_content(payload)
+        try:
+            content = extract_chat_content(payload, allow_reasoning=True)
+        except LlmDecisionError as exc:
+            content = f"<invalid-response>{exc}</invalid-response>"
         usage = payload.get("usage") if isinstance(payload, dict) else {}
         usage = usage if isinstance(usage, dict) else {}
+        try:
+            finish_reason = payload["choices"][0].get("finish_reason")
+        except (KeyError, IndexError, TypeError):
+            finish_reason = None
+        if finish_reason:
+            usage = {**usage, "finish_reason": finish_reason}
         if self.cache:
             self.cache.put(cache_key, content, usage)
         if self.delay_seconds:
             time.sleep(self.delay_seconds)
         return ProviderResult(content=content, usage=usage)
 
+    def cache_key(self, request: NofxRequest) -> str:
+        material = "\0".join(
+            (
+                self.api_base,
+                self.model,
+                str(self.max_output_tokens),
+                "temperature=0",
+                self.strategy_suffix,
+                request.system_prompt,
+                request.user_prompt,
+            )
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+    def is_cached(self, request: NofxRequest) -> bool:
+        return bool(self.cache and self.cache.get(self.cache_key(request)))
+
+    def config_summary(self) -> dict[str, object]:
+        return {
+            "provider": self.name,
+            "model": self.model,
+            "temperature": 0,
+            "max_output_tokens": self.max_output_tokens,
+            "max_retries": self.max_retries,
+            "logical_calls": self.logical_calls,
+            "network_calls": self.network_calls,
+            "max_network_calls": self.max_network_calls,
+            "api_key_configured": bool(self.api_key),
+        }
+
 
 class ReplayCache:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.conn = sqlite3.connect(self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS llm_replay_cache (
@@ -177,7 +252,7 @@ class ReplayCache:
         self.conn.close()
 
 
-def extract_chat_content(payload: str | dict[str, Any]) -> str:
+def extract_chat_content(payload: str | dict[str, Any], *, allow_reasoning: bool = False) -> str:
     if isinstance(payload, str):
         try:
             value = json.loads(payload)
@@ -186,9 +261,14 @@ def extract_chat_content(payload: str | dict[str, Any]) -> str:
     else:
         value = payload
     try:
-        content = value["choices"][0]["message"]["content"]
+        message = value["choices"][0]["message"]
+        content = message.get("content")
     except (KeyError, IndexError, TypeError) as exc:
         raise LlmDecisionError("response does not contain choices[0].message.content") from exc
+    if (not isinstance(content, str) or not content.strip()) and allow_reasoning:
+        reasoning = message.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            content = reasoning
     if not isinstance(content, str) or not content.strip():
         raise LlmDecisionError("response content is empty")
     return content
@@ -217,7 +297,9 @@ def parse_decisions(content: str) -> list[dict[str, Any]]:
 
 
 def validate_decisions(
-    decisions: list[dict[str, Any]], snapshot: NofxSnapshot
+    decisions: list[dict[str, Any]],
+    snapshot: NofxSnapshot,
+    account: AccountSnapshot | None = None,
 ) -> tuple[list[ValidatedDecision], list[str]]:
     valid: list[ValidatedDecision] = []
     errors: list[str] = []
@@ -244,7 +326,15 @@ def validate_decisions(
         )
         if action.startswith("open_"):
             open_count += 1
-            errors.extend(_validate_open(prefix, decision, snapshot))
+            errors.extend(_validate_open(prefix, decision, snapshot, account))
+            if account and (account.position is not None or account.pending_order is not None):
+                errors.append(f"{prefix}: cannot open while a position or order exists")
+        elif action.startswith("close_") and account:
+            expected_side = "long" if action == "close_long" else "short"
+            if account.position is None:
+                errors.append(f"{prefix}: cannot close without a position")
+            elif account.position.symbol != symbol or account.position.side != expected_side:
+                errors.append(f"{prefix}: close action does not match the simulated position")
         valid.append(decision)
     if open_count > 1:
         errors.append("at most one open decision is allowed per request")
@@ -296,7 +386,12 @@ def replay_requests(requests: Iterable[NofxRequest], provider: ReplayProvider) -
     )
 
 
-def _validate_open(prefix: str, decision: ValidatedDecision, snapshot: NofxSnapshot) -> list[str]:
+def _validate_open(
+    prefix: str,
+    decision: ValidatedDecision,
+    snapshot: NofxSnapshot,
+    account: AccountSnapshot | None = None,
+) -> list[str]:
     errors: list[str] = []
     required = {
         "confidence": decision.confidence,
@@ -316,8 +411,11 @@ def _validate_open(prefix: str, decision: ValidatedDecision, snapshot: NofxSnaps
         errors.append(f"{prefix}: leverage must be in (0, 2]")
     if decision.position_size_usd <= 0:
         errors.append(f"{prefix}: position_size_usd must be positive")
-    if snapshot.account_equity and decision.position_size_usd > snapshot.account_equity * 0.5 + 1e-9:
-        errors.append(f"{prefix}: position_size_usd exceeds 50% of captured equity")
+    if decision.risk_usd <= 0:
+        errors.append(f"{prefix}: risk_usd must be positive")
+    equity = account.equity if account else snapshot.account_equity
+    if equity and decision.position_size_usd > equity * 0.5 + 1e-9:
+        errors.append(f"{prefix}: position_size_usd exceeds 50% of account equity")
     market = snapshot.symbols[decision.symbol]
     price = market.current_price
     if not price or price <= 0:
@@ -334,6 +432,21 @@ def _validate_open(prefix: str, decision: ValidatedDecision, snapshot: NofxSnaps
     elif reward / risk < 3.0:
         errors.append(f"{prefix}: reward/risk must be >= 3.0")
     return errors
+
+
+def decision_to_order(decision: ValidatedDecision, decision_at: datetime) -> OrderIntent:
+    return OrderIntent(
+        decision_at=decision_at,
+        symbol=decision.symbol,
+        action=decision.action,
+        score=decision.confidence or 0.0,
+        reason=f"validated LLM {decision.action}",
+        leverage=decision.leverage or 1.0,
+        position_size_usd=decision.position_size_usd,
+        risk_usd=decision.risk_usd,
+        stop_loss=decision.stop_loss,
+        take_profit=decision.take_profit,
+    )
 
 
 def _entry_signal(
