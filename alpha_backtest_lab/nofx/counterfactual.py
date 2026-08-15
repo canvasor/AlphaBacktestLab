@@ -9,6 +9,7 @@ from typing import Any, Iterable, Protocol
 import requests
 
 from .account import AccountConfig, AccountSnapshot, OrderIntent, SimulatedAccount
+from .compact_prompt import CompactPromptBuilder, CompactPromptConfig
 from .indicators import BarFeatures, build_features
 from .llm import (
     LlmDecisionError,
@@ -37,6 +38,37 @@ DEFAULT_COUNTERFACTUAL_SUFFIX = """Counterfactual backtest requirements:
 - Every decision object must include a candidate symbol; never use an empty symbol.
 - Before opening, verify reward/risk is at least 3.0 using the displayed current price."""
 
+COMPACT_SYSTEM_PROMPT = """You are a NOFX counterfactual trading policy evaluated on unseen data.
+
+The user message is authoritative for decision time, simulated account state, positions, candidate
+symbols, and market features. Ignore any account values or limits remembered from other prompts.
+All `tf` and `r15` data are completed candles; only `px` is intrabar. Never infer omitted candles.
+
+Trading rules:
+- Open only when 15m and 30m trends align and 1h/4h do not materially oppose the trade.
+- Confirm with EMA20/EMA50, EMA slope, MACD, RSI14, ATR14, and volume ratio. Avoid chasing an
+  exhausted move. If evidence is mixed, return wait.
+- Opening confidence must be at least 84. Reward/risk from `px` must be at least 3.2. A stop should
+  normally be within 1.2 ATR. Maximum leverage is 1x for BTC/ETH and 2x for altcoins.
+- Position value must not exceed 50% of current equity or available balance. Risk at the stop must
+  not exceed 0.5% of equity. Never open while a position or pending order exists.
+- Manage the displayed simulated position only. Use hold when it remains valid and the matching
+  close action when its thesis is invalidated.
+
+Output the decision FIRST, before any explanation, using exactly:
+<decision>[{"symbol":"...","action":"wait|hold|open_long|open_short|close_long|close_short"}]</decision>
+For an open action also include numeric confidence, leverage, position_size_usd, stop_loss,
+take_profit, and risk_usd. Always use a displayed candidate symbol, including wait/hold. Return at
+most one open action. After the decision, optionally add one short <reasoning> paragraph under 120
+tokens. Do not emit analysis before <decision>."""
+
+COMPACT_COUNTERFACTUAL_SUFFIX = """Compact prompt contract:
+- The user message contains bounded JSON features recomputed only from completed candles.
+- `px` is the only intrabar value and is the decision-time current price.
+- Use `tf` for multi-timeframe trend/indicator checks and `r15` for recent 15m price context.
+- Never assume omitted raw candles or captured-account values.
+- Emit the complete <decision> block before any explanation."""
+
 
 @dataclass(frozen=True)
 class PolicyOutcome:
@@ -59,17 +91,43 @@ class CounterfactualPolicy(Protocol):
         ...
 
 
-class CodePolicy:
-    name = "code"
-
-    def __init__(self, config: StrategyConfig | None = None) -> None:
-        self.config = config or StrategyConfig()
-        self.strategy = NofxTrendStrategy(self.config)
-        self._counters: Counter[str] = Counter()
-        self._feature_cache: dict[
+class RollingFeatureCache:
+    def __init__(self) -> None:
+        self.rebuilds = 0
+        self._cache: dict[
             tuple[str, str],
             tuple[tuple[int, object, tuple[float, float, float, float, float]], tuple[BarFeatures, ...]],
         ] = {}
+
+    def feature_sets(self, market: RollingMarketState) -> dict[tuple[str, str], tuple[BarFeatures, ...]]:
+        dataset = market.to_dataset()
+        feature_sets: dict[tuple[str, str], tuple[BarFeatures, ...]] = {}
+        for key, candles in dataset.candles.items():
+            if not candles:
+                continue
+            signature = (len(candles), candles[-1].timestamp, candles[-1].price_tuple())
+            cached = self._cache.get(key)
+            if cached is None or cached[0] != signature:
+                cached = (signature, build_features(candles))
+                self._cache[key] = cached
+                self.rebuilds += 1
+            feature_sets[key] = cached[1]
+        return feature_sets
+
+
+class CodePolicy:
+    name = "code"
+
+    def __init__(
+        self,
+        config: StrategyConfig | None = None,
+        *,
+        feature_cache: RollingFeatureCache | None = None,
+    ) -> None:
+        self.config = config or StrategyConfig()
+        self.strategy = NofxTrendStrategy(self.config)
+        self._counters: Counter[str] = Counter()
+        self.feature_cache = feature_cache or RollingFeatureCache()
 
     def decide(
         self,
@@ -83,18 +141,9 @@ class CodePolicy:
         if account.position is not None or account.pending_order is not None:
             self._counters["skipped_while_busy"] += 1
             return PolicyOutcome()
-        dataset = market.to_dataset()
-        feature_sets: dict[tuple[str, str], tuple[BarFeatures, ...]] = {}
-        for key, candles in dataset.candles.items():
-            if not candles:
-                continue
-            signature = (len(candles), candles[-1].timestamp, candles[-1].price_tuple())
-            cached = self._feature_cache.get(key)
-            if cached is None or cached[0] != signature:
-                cached = (signature, build_features(candles))
-                self._feature_cache[key] = cached
-                self._counters["feature_series_rebuilt"] += 1
-            feature_sets[key] = cached[1]
+        rebuilds_before = self.feature_cache.rebuilds
+        feature_sets = self.feature_cache.feature_sets(market)
+        self._counters["feature_series_rebuilt"] += self.feature_cache.rebuilds - rebuilds_before
         signals = self.strategy.generate_signals_from_features(
             feature_sets,
             start=request.created_at,
@@ -128,11 +177,26 @@ class CodePolicy:
 class LlmPolicy:
     name = "llm"
 
-    def __init__(self, provider: ReplayProvider, max_provider_calls: int = 200) -> None:
+    def __init__(
+        self,
+        provider: ReplayProvider,
+        max_provider_calls: int = 200,
+        *,
+        prompt_mode: str = "full",
+        max_estimated_prompt_tokens: int | None = None,
+        compact_prompt_config: CompactPromptConfig | None = None,
+    ) -> None:
         if max_provider_calls < 0:
             raise ValueError("max_provider_calls cannot be negative")
+        if prompt_mode not in {"full", "compact"}:
+            raise ValueError("prompt_mode must be 'full' or 'compact'")
+        if max_estimated_prompt_tokens is not None and max_estimated_prompt_tokens < 1:
+            raise ValueError("max_estimated_prompt_tokens must be positive")
         self.provider = provider
         self.max_provider_calls = max_provider_calls
+        self.prompt_mode = prompt_mode
+        self.max_estimated_prompt_tokens = max_estimated_prompt_tokens
+        self.compact_prompt_builder = CompactPromptBuilder(compact_prompt_config)
         if isinstance(provider, OpenAICompatibleProvider):
             configured_limit = provider.max_network_calls
             provider.max_network_calls = (
@@ -144,6 +208,7 @@ class LlmPolicy:
         self._actions: Counter[str] = Counter()
         self._usage: Counter[str] = Counter()
         self._errors: list[dict[str, object]] = []
+        self._decision_samples: list[dict[str, object]] = []
 
     def decide(
         self,
@@ -152,14 +217,48 @@ class LlmPolicy:
         account: AccountSnapshot,
         market: RollingMarketState,
     ) -> PolicyOutcome:
-        del market
         self._counters["decision_requests"] += 1
         try:
-            injected = inject_account_state(request.user_prompt, account)
+            system_prompt = (
+                COMPACT_SYSTEM_PROMPT if self.prompt_mode == "compact" else request.system_prompt
+            )
+            injected = (
+                self.compact_prompt_builder.render(snapshot, account, market)
+                if self.prompt_mode == "compact"
+                else inject_account_state(request.user_prompt, account)
+            )
+            suffix = (
+                self.provider.strategy_suffix
+                if isinstance(self.provider, OpenAICompatibleProvider)
+                else ""
+            )
+            estimated_tokens = self.compact_prompt_builder.estimate_tokens(
+                system_prompt, injected, suffix
+            )
+            self._counters["prompt_chars_total"] += len(system_prompt) + len(injected) + len(suffix)
+            self._counters["estimated_prompt_tokens_total"] += estimated_tokens
+            self._counters["max_estimated_prompt_tokens"] = max(
+                self._counters["max_estimated_prompt_tokens"], estimated_tokens
+            )
+            if (
+                self.max_estimated_prompt_tokens is not None
+                and estimated_tokens > self.max_estimated_prompt_tokens
+            ):
+                raise ProviderCallBudgetExceeded(
+                    "estimated prompt token budget exceeded: "
+                    f"{estimated_tokens} > {self.max_estimated_prompt_tokens}"
+                )
             prompt_hash = hashlib.sha256(
-                f"counterfactual-v1\0{request.system_prompt}\0{injected}".encode("utf-8")
+                f"counterfactual-v3\0{self.prompt_mode}\0{system_prompt}\0{injected}".encode(
+                    "utf-8"
+                )
             ).hexdigest()
-            counterfactual_request = replace(request, user_prompt=injected, prompt_hash=prompt_hash)
+            counterfactual_request = replace(
+                request,
+                system_prompt=system_prompt,
+                user_prompt=injected,
+                prompt_hash=prompt_hash,
+            )
             cached = isinstance(self.provider, OpenAICompatibleProvider) and self.provider.is_cached(
                 counterfactual_request
             )
@@ -173,6 +272,9 @@ class LlmPolicy:
                 )
             result = self.provider.complete(counterfactual_request)
             self._counters["cache_hits" if result.cached else "provider_results"] += 1
+            finish_reason = result.usage.get("finish_reason")
+            if finish_reason:
+                self._counters[f"finish_reason_{finish_reason}"] += 1
             for key, value in result.usage.items():
                 if isinstance(value, (int, float)):
                     self._usage[key] += value
@@ -181,6 +283,17 @@ class LlmPolicy:
             if validation_errors:
                 raise LlmDecisionError("; ".join(validation_errors))
             self._counters["valid_responses"] += 1
+            if len(self._decision_samples) < 100:
+                self._decision_samples.append(
+                    {
+                        "request_id": request.id,
+                        "created_at": request.created_at.isoformat(),
+                        "decisions": [
+                            {"symbol": decision.symbol, "action": decision.action}
+                            for decision in decisions
+                        ],
+                    }
+                )
             orders: list[OrderIntent] = []
             for decision in decisions:
                 self._actions[decision.action] += 1
@@ -216,8 +329,21 @@ class LlmPolicy:
             "actions": dict(sorted(self._actions.items())),
             "usage": dict(self._usage),
             "errors": self._errors,
+            "decision_samples": self._decision_samples,
             "max_provider_calls": self.max_provider_calls,
+            "prompt_mode": self.prompt_mode,
+            "max_estimated_prompt_tokens_limit": self.max_estimated_prompt_tokens,
         }
+        decisions = self._counters["decision_requests"]
+        if decisions:
+            result["average_prompt_chars"] = round(
+                self._counters["prompt_chars_total"] / decisions, 2
+            )
+            result["average_estimated_prompt_tokens"] = round(
+                self._counters["estimated_prompt_tokens_total"] / decisions, 2
+            )
+        if self.prompt_mode == "compact":
+            result["compact_prompt"] = self.compact_prompt_builder.stats()
         if isinstance(self.provider, OpenAICompatibleProvider):
             result["logical_provider_requests"] = self.provider.logical_calls
         return result
@@ -249,12 +375,23 @@ def run_counterfactual(
     policies: dict[str, CounterfactualPolicy],
     *,
     account_config: AccountConfig | None = None,
+    account_configs: dict[str, AccountConfig] | None = None,
     max_bars_per_series: int = 512,
+    max_decision_requests: int | None = None,
 ) -> CounterfactualResult:
     if not policies:
         raise ValueError("at least one policy is required")
+    if max_decision_requests is not None and max_decision_requests < 1:
+        raise ValueError("max_decision_requests must be positive")
     market = RollingMarketState(max_bars_per_series=max_bars_per_series)
-    accounts = {name: SimulatedAccount(account_config) for name in policies}
+    account_configs = account_configs or {}
+    unknown_configs = set(account_configs) - set(policies)
+    if unknown_configs:
+        raise ValueError(f"account configs have no matching policies: {sorted(unknown_configs)}")
+    accounts = {
+        name: SimulatedAccount(account_configs.get(name, account_config))
+        for name in policies
+    }
     counters: Counter[str] = Counter()
     parse_errors: list[dict[str, object]] = []
     stopped_reason = None
@@ -284,7 +421,14 @@ def run_counterfactual(
         }
         if not update.decision_due:
             continue
+        if (
+            max_decision_requests is not None
+            and counters["decision_requests"] >= max_decision_requests
+        ):
+            counters["decision_limit_reached"] = 1
+            break
         counters["decision_requests"] += 1
+        counters["last_decision_request_id"] = request.id
         outcomes: dict[str, PolicyOutcome] = {}
         try:
             for name, policy in policies.items():
@@ -314,6 +458,7 @@ def run_counterfactual(
             "duplicate_candles": market.duplicate_candles,
             "conflicting_candles": market.conflicting_candles,
             "max_bars_per_series": max_bars_per_series,
+            "max_decision_requests": max_decision_requests,
         },
         stopped_reason=stopped_reason,
         stopped_at_request_id=stopped_at_request_id,

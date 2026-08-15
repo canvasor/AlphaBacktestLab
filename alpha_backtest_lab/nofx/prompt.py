@@ -13,9 +13,7 @@ _ACCOUNT_LINE_RE = re.compile(r"(?m)^Account:\s*.*$")
 _POSITIONS_RE = re.compile(r"(?ms)^Current Positions:\s*.*?(?=\n\s*## Candidate Coins\b)")
 
 
-def inject_account_state(user_prompt: str, account: AccountSnapshot) -> str:
-    """Replace captured account fields without touching the historical market payload."""
-
+def render_account_state(account: AccountSnapshot) -> tuple[str, str]:
     account_line = (
         f"Account: Equity {account.equity:.2f} | Balance {account.balance:.2f} "
         f"| PnL {account.realized_pnl:+.2f} | Margin {account.margin_used:.2f} "
@@ -33,6 +31,13 @@ def inject_account_state(user_prompt: str, account: AccountSnapshot) -> str:
             f"| Leverage {position.leverage:.2f}x | Unrealized PnL {account.unrealized_pnl:+.4f} "
             f"| Stop Loss {position.stop_loss:.8f} | Take Profit {position.take_profit:.8f}"
         )
+    return account_line, positions
+
+
+def inject_account_state(user_prompt: str, account: AccountSnapshot) -> str:
+    """Replace captured account fields without touching the historical market payload."""
+
+    account_line, positions = render_account_state(account)
     rendered, account_count = _ACCOUNT_LINE_RE.subn(account_line, user_prompt)
     rendered, positions_count = _POSITIONS_RE.subn(positions, rendered)
     if account_count != 1 or positions_count != 1:

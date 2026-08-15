@@ -102,6 +102,7 @@ class NofxLlmTest(unittest.TestCase):
                 api_key="secret",
                 model="model",
                 cache=cache,
+                thinking_mode="disabled",
             )
             policy = LlmPolicy(provider, max_provider_calls=1)
             first = request_with_prompt(SAMPLE_PROMPT, 1)
@@ -127,7 +128,20 @@ class NofxLlmTest(unittest.TestCase):
         self.assertTrue(cached.cached)
         self.assertEqual("unfinished reasoning", cached.content)
         self.assertEqual(1, post.call_count)
+        self.assertEqual(
+            {"type": "disabled"},
+            post.call_args.kwargs["json"]["thinking"],
+        )
         self.assertEqual(1, policy.stats()["provider_calls"])
+
+    def test_thinking_mode_is_validated(self):
+        with self.assertRaises(ValueError):
+            OpenAICompatibleProvider(
+                api_base="https://example.test",
+                api_key="secret",
+                model="model",
+                thinking_mode="sometimes",
+            )
 
     def test_retry_cannot_exceed_http_call_budget(self):
         class Response:

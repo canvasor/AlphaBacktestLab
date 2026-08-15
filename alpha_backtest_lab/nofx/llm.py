@@ -90,6 +90,7 @@ class OpenAICompatibleProvider:
         max_output_tokens: int = 4096,
         max_retries: int = 2,
         max_network_calls: int | None = None,
+        thinking_mode: str | None = None,
     ) -> None:
         if not api_base or not api_key or not model:
             raise ValueError("api_base, api_key, and model are required")
@@ -102,6 +103,9 @@ class OpenAICompatibleProvider:
         self.delay_seconds = max(delay_seconds, 0.0)
         self.max_output_tokens = max(1, max_output_tokens)
         self.max_retries = max(0, max_retries)
+        if thinking_mode not in {None, "enabled", "disabled"}:
+            raise ValueError("thinking_mode must be 'enabled', 'disabled', or None")
+        self.thinking_mode = thinking_mode
         if max_network_calls is not None and max_network_calls < 0:
             raise ValueError("max_network_calls cannot be negative")
         self.max_network_calls = max_network_calls
@@ -127,19 +131,22 @@ class OpenAICompatibleProvider:
                 )
             self.network_calls += 1
             try:
+                body = {
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": request.user_prompt},
+                    ],
+                    "stream": False,
+                    "temperature": 0,
+                    "max_tokens": self.max_output_tokens,
+                }
+                if self.thinking_mode is not None:
+                    body["thinking"] = {"type": self.thinking_mode}
                 response = requests.post(
                     f"{self.api_base}/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": self.model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": request.user_prompt},
-                        ],
-                        "stream": False,
-                        "temperature": 0,
-                        "max_tokens": self.max_output_tokens,
-                    },
+                    json=body,
                     timeout=self.timeout_seconds,
                 )
                 if response.status_code != 429 and response.status_code < 500:
@@ -176,6 +183,7 @@ class OpenAICompatibleProvider:
                 self.api_base,
                 self.model,
                 str(self.max_output_tokens),
+                f"thinking={self.thinking_mode}",
                 "temperature=0",
                 self.strategy_suffix,
                 request.system_prompt,
@@ -194,6 +202,7 @@ class OpenAICompatibleProvider:
             "temperature": 0,
             "max_output_tokens": self.max_output_tokens,
             "max_retries": self.max_retries,
+            "thinking_mode": self.thinking_mode,
             "logical_calls": self.logical_calls,
             "network_calls": self.network_calls,
             "max_network_calls": self.max_network_calls,

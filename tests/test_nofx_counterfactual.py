@@ -103,6 +103,28 @@ class NofxCounterfactualTest(unittest.TestCase):
 
         self.assertNotEqual(first.cache_key(request), second.cache_key(request))
 
+    def test_decision_limit_stops_normally_without_an_extra_provider_call(self):
+        provider = ScriptedProvider()
+        requests = [
+            replace(
+                request_with_prompt(prompt_at(minute), index),
+                created_at=datetime(2026, 7, 17, 13, minute, tzinfo=UTC),
+            )
+            for index, minute in enumerate((1, 16, 31), 1)
+        ]
+
+        result = run_counterfactual(
+            requests,
+            {"llm": LlmPolicy(provider, max_provider_calls=1)},
+            account_config=AccountConfig(fee_bps=0, slippage_bps=0),
+            max_decision_requests=1,
+        )
+
+        self.assertEqual(1, len(provider.prompts))
+        self.assertEqual(1, result.data_stats["decision_requests"])
+        self.assertEqual(1, result.data_stats["decision_limit_reached"])
+        self.assertIsNone(result.stopped_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

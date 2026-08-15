@@ -110,6 +110,39 @@ class SimulatedAccountTest(unittest.TestCase):
         self.assertEqual([], account.trades)
         self.assertEqual("entry_delay_exceeded", account.events[-1]["reason"])
 
+    def test_execution_delay_skips_first_future_open(self):
+        account = SimulatedAccount(
+            AccountConfig(fee_bps=0, slippage_bps=0, execution_delay_minutes=15)
+        )
+        account.submit(
+            OrderIntent(
+                decision_at=datetime(2026, 1, 1, 10, 1, tzinfo=UTC),
+                symbol="TESTUSDT",
+                action="open_long",
+                stop_loss=99.0,
+                take_profit=103.0,
+                position_size_usd=5_000.0,
+                risk_usd=50.0,
+            )
+        )
+
+        account.advance(
+            completed_bars=(),
+            current_bars={"TESTUSDT": candle(10, 15, current=True)},
+            mark_prices={"TESTUSDT": 100.0},
+            as_of=datetime(2026, 1, 1, 10, 16, tzinfo=UTC),
+        )
+        self.assertIsNone(account.position)
+
+        account.advance(
+            completed_bars=(),
+            current_bars={"TESTUSDT": candle(10, 30, current=True)},
+            mark_prices={"TESTUSDT": 100.0},
+            as_of=datetime(2026, 1, 1, 10, 31, tzinfo=UTC),
+        )
+        self.assertIsNotNone(account.position)
+        self.assertEqual(datetime(2026, 1, 1, 10, 30, tzinfo=UTC), account.position.entry_at)
+
     def test_injects_only_simulated_account_state(self):
         account = SimulatedAccount(AccountConfig())
         as_of = datetime(2026, 7, 17, 13, 1, tzinfo=UTC)

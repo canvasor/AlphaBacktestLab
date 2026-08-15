@@ -18,8 +18,10 @@ if str(ROOT) not in sys.path:
 load_dotenv(ROOT / ".env", override=False)
 
 from alpha_backtest_lab.nofx.account import AccountConfig
+from alpha_backtest_lab.nofx.compact_prompt import CompactPromptConfig
 from alpha_backtest_lab.nofx.comparison import compare_accounts
 from alpha_backtest_lab.nofx.counterfactual import (
+    COMPACT_COUNTERFACTUAL_SUFFIX,
     DEFAULT_COUNTERFACTUAL_SUFFIX,
     CodePolicy,
     LlmPolicy,
@@ -42,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start", help="Optional inclusive ISO-8601 override.")
     parser.add_argument("--end", help="Optional exclusive ISO-8601 override.")
     parser.add_argument("--max-requests", type=int)
+    parser.add_argument(
+        "--max-decisions",
+        type=int,
+        help="Stop normally after this many policy decisions; provider budget remains a safety cap.",
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-bars-per-series", type=int, default=512)
     parser.add_argument("--initial-equity", type=float, default=10_000.0)
@@ -50,12 +57,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--risk-fraction", type=float, default=0.005)
     parser.add_argument("--max-notional-fraction", type=float, default=0.5)
     parser.add_argument("--max-trades-per-day", type=int, default=1)
+    parser.add_argument("--execution-delay-minutes", type=int, default=0)
     parser.add_argument("--volume-ratio", type=float, default=1.5)
     parser.add_argument("--atr-stop-multiple", type=float, default=0.8)
     parser.add_argument("--reward-risk", type=float, default=3.2)
     parser.add_argument("--minimum-supporting-signals", type=int, choices=(2, 3), default=3)
     parser.add_argument("--max-provider-calls", type=int, default=200)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--llm-thinking-mode",
+        choices=("disabled", "enabled"),
+        default="disabled",
+        help="DeepSeek V4 thinking is disabled by default to keep structured decisions bounded.",
+    )
+    parser.add_argument("--llm-prompt-mode", choices=("compact", "full"), default="compact")
+    parser.add_argument("--max-estimated-prompt-tokens", type=int, default=10_000)
+    parser.add_argument("--recent-15m-bars", type=int, default=6)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--delay", type=float, default=0.0)
     parser.add_argument("--cache", default="/tmp/nofx_llm_counterfactual_cache.sqlite")
@@ -92,6 +109,7 @@ def main() -> int:
         max_trades_per_day=args.max_trades_per_day,
         max_holding_bars=strategy.max_holding_bars,
         max_entry_delay_minutes=strategy.max_entry_delay_minutes,
+        execution_delay_minutes=args.execution_delay_minutes,
         max_position_data_gap_minutes=strategy.max_position_data_gap_minutes,
         atr_stop_multiple=args.atr_stop_multiple,
         default_reward_risk=args.reward_risk,
@@ -110,8 +128,14 @@ def main() -> int:
             suffix = (
                 Path(args.strategy_suffix_file).read_text(encoding="utf-8")
                 if args.strategy_suffix_file
-                else DEFAULT_COUNTERFACTUAL_SUFFIX
+                else (
+                    COMPACT_COUNTERFACTUAL_SUFFIX
+                    if args.llm_prompt_mode == "compact"
+                    else DEFAULT_COUNTERFACTUAL_SUFFIX
+                )
             )
+            if args.llm_prompt_mode == "compact" and args.strategy_suffix_file:
+                suffix = f"{suffix}\n\n{COMPACT_COUNTERFACTUAL_SUFFIX}"
             provider = OpenAICompatibleProvider(
                 api_base=os.environ["LLM_API_BASE"],
                 api_key=os.environ["LLM_API_KEY"],
@@ -122,6 +146,7 @@ def main() -> int:
                 delay_seconds=args.delay,
                 max_output_tokens=args.max_output_tokens,
                 max_network_calls=args.max_provider_calls,
+                thinking_mode=args.llm_thinking_mode,
             )
             if args.preflight:
                 print(json.dumps(provider.config_summary(), ensure_ascii=False, indent=2))
@@ -130,7 +155,13 @@ def main() -> int:
             if not args.execute_llm:
                 cache.close()
                 raise SystemExit("real LLM calls require explicit --execute-llm")
-        policies["llm"] = LlmPolicy(provider, max_provider_calls=args.max_provider_calls)
+        policies["llm"] = LlmPolicy(
+            provider,
+            max_provider_calls=args.max_provider_calls,
+            prompt_mode=args.llm_prompt_mode,
+            max_estimated_prompt_tokens=args.max_estimated_prompt_tokens,
+            compact_prompt_config=CompactPromptConfig(recent_15m_bars=args.recent_15m_bars),
+        )
     if args.mode in {"code", "compare"}:
         policies["code"] = CodePolicy(strategy)
 
@@ -148,6 +179,7 @@ def main() -> int:
             policies,
             account_config=account,
             max_bars_per_series=args.max_bars_per_series,
+            max_decision_requests=args.max_decisions,
         )
     finally:
         if cache:
@@ -175,6 +207,10 @@ def main() -> int:
             "effective_start": start,
             "effective_end": end,
             "max_requests": args.max_requests,
+            "max_decisions": args.max_decisions,
+            "llm_prompt_mode": args.llm_prompt_mode if provider else None,
+            "llm_thinking_mode": args.llm_thinking_mode if provider else None,
+            "max_estimated_prompt_tokens": args.max_estimated_prompt_tokens if provider else None,
             "strategy_config": strategy.to_dict(),
             "account_config": asdict(account),
             "source_db_mode": "read-only/query-only",
@@ -201,8 +237,16 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--split must be between 0.5 and 0.9")
     if args.max_requests is not None and args.max_requests < 1:
         raise SystemExit("--max-requests must be positive")
+    if args.max_decisions is not None and args.max_decisions < 1:
+        raise SystemExit("--max-decisions must be positive")
     if args.max_provider_calls < 0:
         raise SystemExit("--max-provider-calls cannot be negative")
+    if args.execution_delay_minutes < 0:
+        raise SystemExit("--execution-delay-minutes cannot be negative")
+    if args.max_estimated_prompt_tokens < 1:
+        raise SystemExit("--max-estimated-prompt-tokens must be positive")
+    if not 1 <= args.recent_15m_bars <= 12:
+        raise SystemExit("--recent-15m-bars must be between 1 and 12")
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
     if args.preflight and (args.mode == "code" or args.provider != "openai"):

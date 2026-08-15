@@ -20,6 +20,7 @@ class AccountConfig:
     max_trades_per_day: int = 1
     max_holding_bars: int = 48
     max_entry_delay_minutes: int = 20
+    execution_delay_minutes: int = 0
     max_position_data_gap_minutes: int = 60
     consecutive_loss_limit: int = 2
     minimum_reward_risk: float = 3.0
@@ -112,6 +113,8 @@ class SimulatedAccount:
         self.config = config or AccountConfig()
         if self.config.initial_equity <= 0:
             raise ValueError("initial_equity must be positive")
+        if self.config.execution_delay_minutes < 0:
+            raise ValueError("execution_delay_minutes cannot be negative")
         self.balance = self.config.initial_equity
         self.position: SimulatedPosition | None = None
         self.pending_order: OrderIntent | None = None
@@ -273,7 +276,10 @@ class SimulatedAccount:
         intent = self.pending_order
         if intent is None or intent.symbol != candle.symbol or candle.timestamp <= intent.decision_at:
             return
-        if candle.timestamp - intent.decision_at > timedelta(minutes=self.config.max_entry_delay_minutes):
+        if candle.timestamp < intent.decision_at + timedelta(minutes=self.config.execution_delay_minutes):
+            return
+        allowed_delay = self.config.max_entry_delay_minutes + self.config.execution_delay_minutes
+        if candle.timestamp - intent.decision_at > timedelta(minutes=allowed_delay):
             self._reject_pending(candle.timestamp, "entry_delay_exceeded")
             return
         if intent.action.startswith("close_"):
@@ -417,8 +423,9 @@ class SimulatedAccount:
         self.position = None
 
     def _expire_pending(self, as_of: datetime) -> None:
+        allowed_delay = self.config.max_entry_delay_minutes + self.config.execution_delay_minutes
         if self.pending_order and as_of - self.pending_order.decision_at > timedelta(
-            minutes=self.config.max_entry_delay_minutes
+            minutes=allowed_delay
         ):
             self._reject_pending(as_of, "entry_delay_exceeded")
 
