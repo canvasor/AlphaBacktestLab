@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
 
 from alpha_backtest_lab.nofx.llm import ReplayCache
@@ -11,10 +11,11 @@ from scripts.run_nofx_llm_staged import _seed_stage2_cache, evaluate_report
 class NofxLlmStagedTest(unittest.TestCase):
     def test_schema_gate_and_behavior_gate(self):
         report = {
-            "run": {"max_estimated_prompt_tokens": 10_000},
+            "run": {"max_decisions": 10, "max_estimated_prompt_tokens": 10_000},
             "policies": {
                 "llm": {
                     "valid_responses": 10,
+                    "decision_requests": 10,
                     "invalid_responses": 0,
                     "max_estimated_prompt_tokens": 5_600,
                     "usage": {"prompt_tokens": 38_000},
@@ -28,10 +29,11 @@ class NofxLlmStagedTest(unittest.TestCase):
 
     def test_gate_rejects_truncation_and_no_open(self):
         report = {
-            "run": {"max_estimated_prompt_tokens": 10_000},
+            "run": {"max_decisions": 10, "max_estimated_prompt_tokens": 10_000},
             "policies": {
                 "llm": {
                     "valid_responses": 10,
+                    "decision_requests": 10,
                     "invalid_responses": 0,
                     "finish_reason_length": 1,
                     "max_estimated_prompt_tokens": 5_600,
@@ -44,6 +46,74 @@ class NofxLlmStagedTest(unittest.TestCase):
         self.assertFalse(evaluate_report(report, require_open=False)["passed"])
         self.assertFalse(evaluate_report(report, require_open=True)["passed"])
 
+    def test_gate_rejects_thinking_when_disabled(self):
+        report = {
+            "run": {
+                "max_decisions": 10,
+                "max_estimated_prompt_tokens": 10_000,
+                "llm_thinking_mode": "disabled",
+            },
+            "policies": {
+                "llm": {
+                    "valid_responses": 10,
+                    "invalid_responses": 0,
+                    "decision_requests": 10,
+                    "max_estimated_prompt_tokens": 5_600,
+                    "usage": {"prompt_tokens": 38_000, "thinking_responses": 1},
+                    "actions": {"wait": 10},
+                }
+            },
+        }
+
+        gate = evaluate_report(report, require_open=False)
+
+        self.assertFalse(gate["passed"])
+        self.assertFalse(gate["checks"]["no_unexpected_thinking"])
+
+    def test_gate_rejects_incomplete_sample(self):
+        report = {
+            "run": {"max_decisions": 10, "max_estimated_prompt_tokens": 10_000},
+            "policies": {
+                "llm": {
+                    "decision_requests": 1,
+                    "valid_responses": 1,
+                    "invalid_responses": 0,
+                    "max_estimated_prompt_tokens": 5_600,
+                    "usage": {"prompt_tokens": 3_800},
+                    "actions": {"wait": 1},
+                }
+            },
+        }
+
+        gate = evaluate_report(report, require_open=False)
+
+        self.assertFalse(gate["passed"])
+        self.assertFalse(gate["checks"]["completed_decisions"])
+
+    def test_gate_rejects_incomplete_ollama_telemetry(self):
+        report = {
+            "run": {
+                "provider": "ollama-cloud",
+                "max_decisions": 10,
+                "max_estimated_prompt_tokens": 10_000,
+            },
+            "policies": {
+                "llm": {
+                    "decision_requests": 10,
+                    "valid_responses": 10,
+                    "invalid_responses": 0,
+                    "max_estimated_prompt_tokens": 5_600,
+                    "usage": {"prompt_tokens": 38_000, "complete_responses": 9},
+                    "actions": {"wait": 10},
+                }
+            },
+        }
+
+        gate = evaluate_report(report, require_open=False)
+
+        self.assertFalse(gate["passed"])
+        self.assertFalse(gate["checks"]["complete_provider_telemetry"])
+
     def test_stage2_cache_merges_stage1_entries_when_resuming(self):
         with tempfile.TemporaryDirectory() as directory:
             stage1_path = Path(directory) / "stage1.sqlite"
@@ -53,6 +123,7 @@ class NofxLlmStagedTest(unittest.TestCase):
             stage1.close()
             stage2 = ReplayCache(stage2_path)
             stage2.put("second", "two", {"prompt_tokens": 20})
+            stage2.put("first", "stale", {"prompt_tokens": 5})
             stage2.close()
 
             _seed_stage2_cache(stage1_path, stage2_path)

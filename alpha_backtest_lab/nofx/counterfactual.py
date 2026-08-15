@@ -48,17 +48,17 @@ Trading rules:
 - Open only when 15m and 30m trends align and 1h/4h do not materially oppose the trade.
 - Confirm with EMA20/EMA50, EMA slope, MACD, RSI14, ATR14, and volume ratio. Avoid chasing an
   exhausted move. If evidence is mixed, return wait.
-- Opening confidence must be at least 84. Reward/risk from `px` must be at least 3.2. A stop should
-  normally be within 1.2 ATR. Maximum leverage is 1x for BTC/ETH and 2x for altcoins.
-- Position value must not exceed 50% of current equity or available balance. Risk at the stop must
-  not exceed 0.5% of equity. Never open while a position or pending order exists.
+- Opening confidence must be at least 84. Maximum leverage is 1x for BTC/ETH and 2x for altcoins.
+- The deterministic account risk manager, not you, calculates position size, stop loss, take profit,
+  and risk at the future fill from completed-candle ATR and actual equity.
+- Never open while a position or pending order exists.
 - Manage the displayed simulated position only. Use hold when it remains valid and the matching
   close action when its thesis is invalidated.
 
 Output the decision FIRST, before any explanation, using exactly:
 <decision>[{"symbol":"...","action":"wait|hold|open_long|open_short|close_long|close_short"}]</decision>
-For an open action also include numeric confidence, leverage, position_size_usd, stop_loss,
-take_profit, and risk_usd. Always use a displayed candidate symbol, including wait/hold. Return at
+For an open action include only numeric confidence and leverage. Do not output position_size_usd,
+stop_loss, take_profit, or risk_usd. Always use a displayed candidate symbol, including wait/hold. Return at
 most one open action. After the decision, optionally add one short <reasoning> paragraph under 120
 tokens. Do not emit analysis before <decision>."""
 
@@ -195,6 +195,7 @@ class LlmPolicy:
         self.provider = provider
         self.max_provider_calls = max_provider_calls
         self.prompt_mode = prompt_mode
+        self.managed_risk = prompt_mode == "compact"
         self.max_estimated_prompt_tokens = max_estimated_prompt_tokens
         self.compact_prompt_builder = CompactPromptBuilder(compact_prompt_config)
         if isinstance(provider, OpenAICompatibleProvider):
@@ -279,9 +280,30 @@ class LlmPolicy:
                 if isinstance(value, (int, float)):
                     self._usage[key] += value
             raw = parse_decisions(result.content)
-            decisions, validation_errors = validate_decisions(raw, snapshot, account)
+            decisions, validation_errors = validate_decisions(
+                raw,
+                snapshot,
+                account,
+                managed_risk=self.managed_risk,
+            )
             if validation_errors:
                 raise LlmDecisionError("; ".join(validation_errors))
+            orders: list[OrderIntent] = []
+            for decision in decisions:
+                if decision.action in {"open_long", "open_short", "close_long", "close_short"}:
+                    latest = (
+                        self.compact_prompt_builder.latest_feature(decision.symbol, "15m")
+                        if self.managed_risk and decision.action.startswith("open_")
+                        else None
+                    )
+                    orders.append(
+                        decision_to_order(
+                            decision,
+                            request.created_at,
+                            managed_risk=self.managed_risk,
+                            atr=latest.atr14 if latest else None,
+                        )
+                    )
             self._counters["valid_responses"] += 1
             if len(self._decision_samples) < 100:
                 self._decision_samples.append(
@@ -294,11 +316,8 @@ class LlmPolicy:
                         ],
                     }
                 )
-            orders: list[OrderIntent] = []
             for decision in decisions:
                 self._actions[decision.action] += 1
-                if decision.action in {"open_long", "open_short", "close_long", "close_short"}:
-                    orders.append(decision_to_order(decision, request.created_at))
             return PolicyOutcome(orders=tuple(orders))
         except LlmProviderCallBudgetExceeded as exc:
             raise ProviderCallBudgetExceeded(str(exc)) from exc
@@ -333,6 +352,9 @@ class LlmPolicy:
             "max_provider_calls": self.max_provider_calls,
             "prompt_mode": self.prompt_mode,
             "max_estimated_prompt_tokens_limit": self.max_estimated_prompt_tokens,
+            "risk_management": (
+                "deterministic_account" if self.managed_risk else "model_supplied"
+            ),
         }
         decisions = self._counters["decision_requests"]
         if decisions:

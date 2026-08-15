@@ -21,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument("--output-dir", default="reports/nofx_llm_stages")
     parser.add_argument("--cache-dir", default="/tmp/nofx_llm_stages")
+    parser.add_argument("--provider", choices=("openai", "ollama"), default="ollama")
     parser.add_argument("--stage1-decisions", type=int, default=10)
     parser.add_argument("--stage2-additional-decisions", type=int, default=30)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
@@ -53,6 +54,7 @@ def main() -> int:
     first = _load_report(stage1_report)
     stage1_gate = evaluate_report(first, require_open=False)
     manifest: dict[str, object] = {
+        "provider": args.provider,
         "stage1": {
             "report": str(stage1_report),
             "cache": str(stage1_cache),
@@ -100,15 +102,23 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
     valid = int(policy.get("valid_responses", 0))
     invalid = int(policy.get("invalid_responses", 0))
     evaluated = valid + invalid
+    expected_decisions = int(report["run"].get("max_decisions") or 0)
+    decision_requests = int(policy.get("decision_requests", 0))
     validity_rate = valid / evaluated if evaluated else 0.0
     actions = policy.get("actions", {})
-    open_actions = int(actions.get("open_long", 0)) + int(actions.get("open_short", 0))
+    open_actions = (
+        int(actions.get("open_long", 0))
+        + int(actions.get("open_short", 0))
+    )
     usage = policy.get("usage", {})
     prompt_tokens = int(usage.get("prompt_tokens", 0))
     average_actual_prompt_tokens = prompt_tokens / evaluated if evaluated else None
     max_estimated = int(policy.get("max_estimated_prompt_tokens", 0))
     token_limit = int(report["run"]["max_estimated_prompt_tokens"])
     checks = {
+        "completed_decisions": (
+            expected_decisions > 0 and decision_requests == expected_decisions
+        ),
         "validity_rate": validity_rate >= 0.98,
         "estimated_prompt_tokens": max_estimated <= token_limit,
         "actual_average_prompt_tokens": (
@@ -117,6 +127,13 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
         ),
         "no_length_truncation": int(policy.get("finish_reason_length", 0)) == 0,
     }
+    if report["run"].get("provider") == "ollama-cloud":
+        complete_responses = int(usage.get("complete_responses", 0))
+        checks["complete_provider_telemetry"] = (
+            evaluated > 0 and complete_responses == evaluated
+        )
+    if report["run"].get("llm_thinking_mode") == "disabled":
+        checks["no_unexpected_thinking"] = int(usage.get("thinking_responses", 0)) == 0
     if require_open:
         checks["produced_open_action"] = open_actions > 0
     return {
@@ -124,6 +141,8 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
         "checks": checks,
         "valid_responses": valid,
         "invalid_responses": invalid,
+        "decision_requests": decision_requests,
+        "expected_decisions": expected_decisions,
         "validity_rate": round(validity_rate, 6),
         "average_actual_prompt_tokens": (
             round(average_actual_prompt_tokens, 2)
@@ -149,7 +168,7 @@ def _run_batch(
         "--mode",
         "llm",
         "--provider",
-        "openai",
+        args.provider,
         "--execute-llm",
         "--window",
         "out-of-sample",
@@ -204,7 +223,7 @@ def _seed_stage2_cache(stage1: Path, stage2: Path) -> None:
         conn.execute("ATTACH DATABASE ? AS stage1", (str(stage1.resolve()),))
         conn.execute(
             """
-            INSERT OR IGNORE INTO main.llm_replay_cache(cache_key, content, usage_json, created_at)
+            INSERT OR REPLACE INTO main.llm_replay_cache(cache_key, content, usage_json, created_at)
             SELECT cache_key, content, usage_json, created_at
             FROM stage1.llm_replay_cache
             """

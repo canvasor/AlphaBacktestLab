@@ -16,7 +16,9 @@
 - 4 折 walk-forward 共 36 笔互不重叠验证交易；基准复合收益 +0.20%，Profit Factor 1.028，仅 2/4 折为正。
 - 2 倍费用/滑点为 -3.66%，15 分钟延迟为 -2.90%，二者叠加为 -4.65%；代码策略 gate 失败。
 - 100 个 OOS prompt 的 compact 审计无解析、候选、价格或未来数据错误；保守估算从 51.5k 降到 5.54k token，实际模型输入约 3.76k token。
-- 真实 LLM 第一阶段因兼容代理未透传 DeepSeek 非思考开关而失败：最终批次 10/10 均在输出决策前触发长度截断，有效率 0%，未进入 30-50 次阶段。
+- 旧兼容代理未透传 DeepSeek 非思考开关；现已改用 Ollama Cloud 原生 `/api/chat`，`think: false` 生效，模型为 `deepseek-v4-flash:cloud`。
+- 原生 provider 的 schema 阶段 10/10 有效，行为阶段累计 40/40 有效，平均实际输入约 3.76k token，14 次开仓动作，无截断和意外 thinking。
+- LLM 回放最终只形成 2 笔已平仓交易，两笔均止损：收益 -0.688%，PF 0，2 倍成本收益 -0.837%；LLM 策略部署 gate 失败。
 - 当前可交付的是可复现、自动停损的研究方案，不是可上线策略。
 
 ## 2. 数据源约束
@@ -114,15 +116,16 @@ LLM 输出必须包含 `<decision>`，内部必须是 JSON 数组。校验器强
 - action 只能是 `open_long`、`open_short`、`close_long`、`close_short`、`hold`、`wait`。
 - symbol 必须属于该请求的候选集。
 - 一次最多一个开仓动作。
-- 开仓必须提供数值型 leverage、position size、stop loss、take profit、confidence 和 risk。
-- confidence 不低于 84，leverage 不高于 2，仓位不高于模拟账户权益的 50%。
-- 止损和止盈方向正确，收益风险比不低于 3.0。
+- compact 模式开仓只要求模型提供 symbol、action、confidence 和 leverage；confidence 不低于 84，leverage 必须在 `(0, 2]`。
+- compact 模式忽略模型额外生成的仓位、止损、止盈和风险数值，防止模型算术误差绕过统一风险层。
+- full/captured 模式仍要求数值型 position size、stop loss、take profit 和 risk，并校验 50% 名义仓位上限、方向和至少 3.0 的收益风险比。
+- 所有模式都保留一次最多一个开仓、候选标的、账户忙碌和每日交易次数校验。
 
-当前 LLM 回测是 stateful counterfactual replay：每个决策点都把模拟权益、余额、已实现/未实现盈亏、保证金、持仓方向、数量、入场价、标记价、杠杆和止盈止损反写到后续历史 prompt。模型的开仓和平仓动作经同一校验器进入模拟账户，成交规则与代码模式一致。
+当前 LLM 回测是 stateful counterfactual replay：每个决策点都把模拟权益、余额、已实现/未实现盈亏、保证金、持仓方向、数量、入场价、标记价、杠杆和止盈止损反写到后续历史 prompt。模型的开仓和平仓动作经同一校验器进入模拟账户，成交规则与代码模式一致。compact 模式在信号时只传入最新已完成 15m K 线的 ATR；账户在未来实际成交价上按实际权益计算 0.5% 风险预算、0.8 ATR 止损、3.2R 止盈和 50% 名义仓位上限。
 
 compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价、OI、funding，以及 15m/30m/1h/4h 的最新 OHLCV、EMA20/EMA50、EMA20 slope、MACD、RSI14、ATR14/ATR%、成交量比、一根收益率和最近 6 根已完成 15m K 线。系统 prompt 也改为无捕获账户数值的固定契约，模拟账户是唯一账户真值。
 
-真实模型回放必须显式使用 `--provider openai --execute-llm`。`--max-provider-calls` 是实际 HTTP 尝试的硬上限，重试也占额度；`--max-decisions` 是正常结束的决策数上限。相同 endpoint、model、thinking 模式、生成参数、system prompt 和 user prompt 使用独立 SQLite 缓存，权限为 `0600`。
+真实模型回放必须显式使用网络 provider 和 `--execute-llm`。DeepSeek 官方兼容接口使用 `--provider openai`；Ollama Cloud 使用 `--provider ollama`，原生请求发送到 `/api/chat` 并把 thinking 模式映射为 `think: false/true`。`--max-provider-calls` 是实际 HTTP 尝试的硬上限，重试也占额度；`--max-decisions` 是正常结束的决策数上限。相同 provider、endpoint、model、thinking 模式、生成参数、system prompt 和 user prompt 使用独立 SQLite 缓存，权限为 `0600`。
 
 本轮 100 个 OOS prompt 的零网络审计结果：
 
@@ -133,7 +136,7 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 
 候选集合、当前价和完成 K 线时间全部一致，未来特征错误为 0。最终真实批次的 provider 实际 prompt token 平均为 3,764。
 
-三次相互隔离的 10-call 诊断批次如下。前两次用于定位并修复 stale system prompt，第三次验证 provider 的 thinking 开关：
+旧兼容代理的三次相互隔离诊断批次如下。前两次定位 stale system prompt，第三次确认代理没有透传 thinking 开关：
 
 | 批次 | 有效响应 | 平均输入 token | 平均输出 token | 结论 |
 | --- | ---: | ---: | ---: | --- |
@@ -141,7 +144,16 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 | compact system，1,200 输出上限 | 0/10 | 3,764 | 1,200 | 10 次 length |
 | 请求 `thinking=disabled`，800 输出上限 | 0/10 | 3,764 | 800 | 代理未透传开关，10 次 length |
 
-总计 30 次诊断调用，均使用独立缓存；没有进入 30-50 次行为批次。要恢复 LLM 研究，应先让 `LLM_API_BASE` 确认透传 DeepSeek V4 的 `thinking: {"type":"disabled"}`，或明确审批更高输出预算后重新从第一阶段开始。
+旧代理总计 30 次调用，均使用独立缓存；该结果不再作为当前 Ollama provider 的 gate 结论。
+
+改用 Ollama Cloud 原生协议后，先执行了两轮 10-call 校准。校准暴露了模型收益风险比小数运算和 50% 仓位边界误差，因此没有放松安全校验，而是将 compact 模式的数值风险管理移入确定性账户。最终独立批次结果：
+
+| 阶段 | 有效响应 | 平均实际输入 token | 最大估算 token | 开仓动作 | gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| schema | 10/10 | 3,740.70 | 5,545 | 2 | 通过 |
+| behavior，累计 | 40/40 | 3,759.97 | 5,545 | 14 | 通过 |
+
+累计用量为 150,399 输入 token 和 5,406 输出 token。账户只完成 2 笔交易，最终权益 9,931.24，收益 -0.688%，最大回撤 0.688%，PF 0，2 倍成本收益 -0.837%。因此 provider、schema 和行为扩展 gate 已通过，但交易样本数、收益、PF 和成本压力部署 gate 均失败。可复现报告位于 `reports/nofx_llm_stages_ollama_v3/`。
 
 ## 6. 运行命令
 
@@ -206,12 +218,20 @@ compact prompt 的 100 样本零网络审计：
   --output /tmp/nofx_counterfactual_captured.json
 ```
 
-真实模型预检，不发网络请求且不显示密钥：
+Ollama Cloud 配置使用独立环境变量：
+
+```dotenv
+LLM_OLLAMA_KEY=your_ollama_api_key
+LLM_OLLAMA_BASE=https://ollama.com/v1
+LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
+```
+
+Ollama provider 会把尾部 `/v1` 规范化为 Cloud host，再请求原生 `/api/chat`。真实模型预检不发网络请求且不显示密钥：
 
 ```bash
 .venv/bin/python scripts/run_nofx_counterfactual.py \
   --mode compare \
-  --provider openai \
+  --provider ollama \
   --preflight
 ```
 
@@ -220,7 +240,7 @@ compact prompt 的 100 样本零网络审计：
 ```bash
 .venv/bin/python scripts/run_nofx_counterfactual.py \
   --mode llm \
-  --provider openai \
+  --provider ollama \
   --window out-of-sample \
   --max-decisions 10 \
   --max-provider-calls 10 \
@@ -238,6 +258,7 @@ compact prompt 的 100 样本零网络审计：
 .venv/bin/python scripts/run_nofx_llm_staged.py \
   --execute-llm \
   --output-dir reports/nofx_llm_stages \
+  --provider ollama \
   --cache-dir /tmp/nofx_llm_stages
 ```
 
@@ -262,12 +283,13 @@ compact prompt 的 100 样本零网络审计：
 - 相邻时间切分或 walk-forward 结果方向一致。
 - LLM 路径记录模型、注入后的 prompt 缓存键、token 和校验错误。
 
-当前结论：研究与回测基础设施通过，代码策略和 LLM provider gate 均未通过，持续模拟盘未开发也不得启动。
+当前结论：研究与回测基础设施及 Ollama provider gate 已通过；代码策略和 LLM 策略的部署 gate 均未通过，持续模拟盘未开发也不得启动。
 
 ## 8. 后续开发顺序
 
-1. 修复或更换 `LLM_API_BASE`，确认 DeepSeek V4 非思考模式透传；随后只重跑 10 次 schema 阶段。
+1. 冻结当前 Ollama schema/provider 基线，后续运行复用缓存并为每批设置独立 HTTP 硬预算。
 2. 接入独立交易所 15m K 线作为价格真值，量化 prompt K 线修订偏差。
-3. 根据 walk-forward 失败原因重新定义信号候选，不使用本轮验证窗调参。
-4. 代码与 LLM 分别在独立验证窗积累至少 30-50 笔交易且通过全部 gate 后，才开发持续模拟账户服务。
-5. 通过持续模拟盘后再设计 live signal，不复用 capture 代理请求线程执行回测或交易。
+3. 根据 walk-forward 和两笔 LLM 止损的失败原因重新定义信号候选，不使用本轮验证窗调参。
+4. 在新的独立 OOS 时间切片扩充 LLM 研究，保持每日交易上限，不为凑样本放松账户风控。
+5. 代码与 LLM 分别积累至少 30-50 笔独立验证交易且通过全部 gate 后，才开发持续模拟账户服务。
+6. 通过持续模拟盘后再设计 live signal，不复用 capture 代理请求线程执行回测或交易。

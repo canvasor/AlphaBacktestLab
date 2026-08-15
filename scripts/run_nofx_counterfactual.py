@@ -27,7 +27,12 @@ from alpha_backtest_lab.nofx.counterfactual import (
     LlmPolicy,
     run_counterfactual,
 )
-from alpha_backtest_lab.nofx.llm import CapturedResponseProvider, OpenAICompatibleProvider, ReplayCache
+from alpha_backtest_lab.nofx.llm import (
+    CapturedResponseProvider,
+    OllamaCloudProvider,
+    OpenAICompatibleProvider,
+    ReplayCache,
+)
 from alpha_backtest_lab.nofx.source import NofxRequestSource
 from alpha_backtest_lab.nofx.strategy import StrategyConfig
 
@@ -37,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run stateful NOFX code/LLM counterfactual backtests on one shared market timeline."
     )
     parser.add_argument("--mode", choices=("code", "llm", "compare"), default="compare")
-    parser.add_argument("--provider", choices=("captured", "openai"), default="openai")
+    parser.add_argument("--provider", choices=("captured", "openai", "ollama"), default="openai")
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument("--window", choices=("full", "in-sample", "out-of-sample"), default="out-of-sample")
     parser.add_argument("--split", type=float, default=0.7)
@@ -122,7 +127,7 @@ def main() -> int:
         if args.provider == "captured":
             provider = CapturedResponseProvider()
         else:
-            _require_llm_config()
+            _require_llm_config(args.provider)
             _enforce_cache_limit(Path(args.cache), args.max_cache_mib)
             cache = ReplayCache(args.cache)
             suffix = (
@@ -136,10 +141,15 @@ def main() -> int:
             )
             if args.llm_prompt_mode == "compact" and args.strategy_suffix_file:
                 suffix = f"{suffix}\n\n{COMPACT_COUNTERFACTUAL_SUFFIX}"
-            provider = OpenAICompatibleProvider(
-                api_base=os.environ["LLM_API_BASE"],
-                api_key=os.environ["LLM_API_KEY"],
-                model=os.environ["LLM_MODEL"],
+            provider_class = (
+                OllamaCloudProvider if args.provider == "ollama" else OpenAICompatibleProvider
+            )
+            env_prefix = "LLM_OLLAMA" if args.provider == "ollama" else "LLM_API"
+            model_env = "LLM_OLLAMA_MODEL" if args.provider == "ollama" else "LLM_MODEL"
+            provider = provider_class(
+                api_base=os.environ[f"{env_prefix}_BASE"],
+                api_key=os.environ[f"{env_prefix}_KEY"],
+                model=os.environ[model_env],
                 timeout_seconds=args.timeout,
                 strategy_suffix=suffix,
                 cache=cache,
@@ -165,7 +175,7 @@ def main() -> int:
     if args.mode in {"code", "compare"}:
         policies["code"] = CodePolicy(strategy)
 
-    include_system = args.mode in {"llm", "compare"} and args.provider == "openai"
+    include_system = args.mode in {"llm", "compare"} and args.provider in {"openai", "ollama"}
     include_response = args.mode in {"llm", "compare"} and args.provider == "captured"
     try:
         result = run_counterfactual(
@@ -184,7 +194,7 @@ def main() -> int:
     finally:
         if cache:
             cache.close()
-    if args.provider == "openai" and args.mode in {"llm", "compare"}:
+    if args.provider in {"openai", "ollama"} and args.mode in {"llm", "compare"}:
         _enforce_cache_limit(Path(args.cache), args.max_cache_mib)
 
     body = result.to_dict(args.include_equity_curve)
@@ -200,7 +210,11 @@ def main() -> int:
             "git_dirty": _git_dirty(),
             "mode": args.mode,
             "provider": provider.name if provider else None,
-            "model": os.getenv("LLM_MODEL") if provider and args.provider == "openai" else None,
+            "model": (
+                os.getenv("LLM_OLLAMA_MODEL")
+                if provider and args.provider == "ollama"
+                else os.getenv("LLM_MODEL") if provider and args.provider == "openai" else None
+            ),
             "window": args.window,
             "split_ratio": args.split,
             "split_at": split_at,
@@ -249,8 +263,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--recent-15m-bars must be between 1 and 12")
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
-    if args.preflight and (args.mode == "code" or args.provider != "openai"):
-        raise SystemExit("--preflight requires LLM/compare mode with --provider openai")
+    if args.preflight and (args.mode == "code" or args.provider not in {"openai", "ollama"}):
+        raise SystemExit("--preflight requires LLM/compare mode with a network provider")
 
 
 def _window_bounds(args: argparse.Namespace, split_at: str | None) -> tuple[str | None, str | None]:
@@ -267,8 +281,13 @@ def _window_bounds(args: argparse.Namespace, split_at: str | None) -> tuple[str 
     return start, end
 
 
-def _require_llm_config() -> None:
-    missing = [name for name in ("LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL") if not os.getenv(name)]
+def _require_llm_config(provider: str) -> None:
+    names = (
+        ("LLM_OLLAMA_BASE", "LLM_OLLAMA_KEY", "LLM_OLLAMA_MODEL")
+        if provider == "ollama"
+        else ("LLM_API_BASE", "LLM_API_KEY", "LLM_MODEL")
+    )
+    missing = [name for name in names if not os.getenv(name)]
     if missing:
         raise SystemExit(f"missing LLM configuration keys: {', '.join(missing)}")
 

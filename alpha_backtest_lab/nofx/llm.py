@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -130,6 +131,7 @@ class OpenAICompatibleProvider:
                     f"provider call budget exhausted after {self.max_network_calls} HTTP attempts"
                 )
             self.network_calls += 1
+            response = None
             try:
                 body = {
                     "model": self.model,
@@ -154,7 +156,7 @@ class OpenAICompatibleProvider:
                     break
                 response.raise_for_status()
             except requests.RequestException:
-                if attempt >= self.max_retries:
+                if not _retryable_failure(response) or attempt >= self.max_retries:
                     raise
                 time.sleep(min(2**attempt, 4))
         assert response is not None
@@ -208,6 +210,123 @@ class OpenAICompatibleProvider:
             "max_network_calls": self.max_network_calls,
             "api_key_configured": bool(self.api_key),
         }
+
+
+class OllamaCloudProvider(OpenAICompatibleProvider):
+    """Ollama native chat provider with explicit thinking control."""
+
+    name = "ollama-cloud"
+
+    def __init__(self, **kwargs: Any) -> None:
+        api_base = str(kwargs.pop("api_base", ""))
+        super().__init__(api_base=_ollama_native_base(api_base), **kwargs)
+
+    def complete(self, request: NofxRequest) -> ProviderResult:
+        cache_key = self.cache_key(request)
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if cached:
+                return ProviderResult(content=cached[0], usage=cached[1], cached=True)
+
+        self.logical_calls += 1
+        system_prompt = request.system_prompt
+        if self.strategy_suffix:
+            system_prompt = f"{system_prompt}\n\n{self.strategy_suffix}".strip()
+        response = None
+        for attempt in range(self.max_retries + 1):
+            if self.max_network_calls is not None and self.network_calls >= self.max_network_calls:
+                raise LlmProviderCallBudgetExceeded(
+                    f"provider call budget exhausted after {self.max_network_calls} HTTP attempts"
+                )
+            self.network_calls += 1
+            response = None
+            try:
+                body: dict[str, Any] = {
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": request.user_prompt},
+                    ],
+                    "stream": False,
+                    "options": {
+                        "temperature": 0,
+                        "num_predict": self.max_output_tokens,
+                    },
+                }
+                if self.thinking_mode is not None:
+                    body["think"] = self.thinking_mode == "enabled"
+                response = requests.post(
+                    f"{self.api_base}/api/chat",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=self.timeout_seconds,
+                )
+                if response.status_code != 429 and response.status_code < 500:
+                    response.raise_for_status()
+                    break
+                response.raise_for_status()
+            except requests.RequestException:
+                if not _retryable_failure(response) or attempt >= self.max_retries:
+                    raise
+                time.sleep(min(2**attempt, 4))
+        assert response is not None
+        payload = response.json()
+        telemetry_errors: list[str] = []
+        done_reason = payload.get("done_reason")
+        if payload.get("done") is not True:
+            telemetry_errors.append("response is not complete")
+        if done_reason not in {"stop", "length"}:
+            telemetry_errors.append("response has an unrecognized done_reason")
+        prompt_tokens = _usage_integer(payload.get("prompt_eval_count"))
+        completion_tokens = _usage_integer(payload.get("eval_count"))
+        if prompt_tokens is None or prompt_tokens <= 0:
+            telemetry_errors.append("prompt_eval_count must be a positive integer")
+        if completion_tokens is None or completion_tokens <= 0:
+            telemetry_errors.append("eval_count must be a positive integer")
+        try:
+            content, thinking_present = extract_ollama_content(payload, allow_reasoning=True)
+        except LlmDecisionError as exc:
+            telemetry_errors.append(str(exc))
+            content = ""
+            thinking_present = False
+        if telemetry_errors:
+            content = f"<invalid-response>{'; '.join(telemetry_errors)}</invalid-response>"
+        prompt_tokens = prompt_tokens or 0
+        completion_tokens = completion_tokens or 0
+        usage: dict[str, Any] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "complete_responses": 0 if telemetry_errors else 1,
+        }
+        if isinstance(done_reason, str) and done_reason:
+            usage["finish_reason"] = done_reason
+        if thinking_present:
+            usage["thinking_responses"] = 1
+        if self.cache:
+            self.cache.put(cache_key, content, usage)
+        if self.delay_seconds:
+            time.sleep(self.delay_seconds)
+        return ProviderResult(content=content, usage=usage)
+
+    def cache_key(self, request: NofxRequest) -> str:
+        material = "\0".join(
+            (
+                "ollama-native-chat-v2",
+                self.api_base,
+                self.model,
+                str(self.max_output_tokens),
+                f"thinking={self.thinking_mode}",
+                "temperature=0",
+                self.strategy_suffix,
+                request.system_prompt,
+                request.user_prompt,
+            )
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 class ReplayCache:
@@ -283,6 +402,45 @@ def extract_chat_content(payload: str | dict[str, Any], *, allow_reasoning: bool
     return content
 
 
+def extract_ollama_content(
+    payload: dict[str, Any], *, allow_reasoning: bool = False
+) -> tuple[str, bool]:
+    try:
+        message = payload["message"]
+        content = message.get("content")
+        thinking = message.get("thinking")
+    except (KeyError, TypeError) as exc:
+        raise LlmDecisionError("response does not contain message.content") from exc
+    thinking_present = isinstance(thinking, str) and bool(thinking.strip())
+    if (not isinstance(content, str) or not content.strip()) and allow_reasoning and thinking_present:
+        content = thinking
+    if not isinstance(content, str) or not content.strip():
+        raise LlmDecisionError("response content is empty")
+    return content, thinking_present
+
+
+def _ollama_native_base(api_base: str) -> str:
+    base = api_base.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base.rstrip("/")
+
+
+def _usage_integer(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _retryable_failure(response: Any) -> bool:
+    if response is None:
+        return True
+    status_code = getattr(response, "status_code", None)
+    return status_code == 429 or (isinstance(status_code, int) and status_code >= 500)
+
+
 def parse_decisions(content: str) -> list[dict[str, Any]]:
     match = _DECISION_RE.search(content or "")
     if not match:
@@ -309,6 +467,8 @@ def validate_decisions(
     decisions: list[dict[str, Any]],
     snapshot: NofxSnapshot,
     account: AccountSnapshot | None = None,
+    *,
+    managed_risk: bool = False,
 ) -> tuple[list[ValidatedDecision], list[str]]:
     valid: list[ValidatedDecision] = []
     errors: list[str] = []
@@ -335,7 +495,15 @@ def validate_decisions(
         )
         if action.startswith("open_"):
             open_count += 1
-            errors.extend(_validate_open(prefix, decision, snapshot, account))
+            errors.extend(
+                _validate_open(
+                    prefix,
+                    decision,
+                    snapshot,
+                    account,
+                    managed_risk=managed_risk,
+                )
+            )
             if account and (account.position is not None or account.pending_order is not None):
                 errors.append(f"{prefix}: cannot open while a position or order exists")
         elif action.startswith("close_") and account:
@@ -400,24 +568,39 @@ def _validate_open(
     decision: ValidatedDecision,
     snapshot: NofxSnapshot,
     account: AccountSnapshot | None = None,
+    *,
+    managed_risk: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     required = {
         "confidence": decision.confidence,
         "leverage": decision.leverage,
-        "position_size_usd": decision.position_size_usd,
-        "stop_loss": decision.stop_loss,
-        "take_profit": decision.take_profit,
-        "risk_usd": decision.risk_usd,
     }
+    if not managed_risk:
+        required.update(
+            {
+                "position_size_usd": decision.position_size_usd,
+                "stop_loss": decision.stop_loss,
+                "take_profit": decision.take_profit,
+                "risk_usd": decision.risk_usd,
+            }
+        )
     missing = [key for key, value in required.items() if value is None]
     if missing:
         return [f"{prefix}: missing numeric fields {', '.join(missing)}"]
-    assert all(value is not None for value in required.values())
+    assert decision.confidence is not None
+    assert decision.leverage is not None
     if decision.confidence < 84:
         errors.append(f"{prefix}: confidence must be >= 84")
     if not 0 < decision.leverage <= 2:
         errors.append(f"{prefix}: leverage must be in (0, 2]")
+    if managed_risk:
+        return errors
+
+    assert decision.position_size_usd is not None
+    assert decision.risk_usd is not None
+    assert decision.stop_loss is not None
+    assert decision.take_profit is not None
     if decision.position_size_usd <= 0:
         errors.append(f"{prefix}: position_size_usd must be positive")
     if decision.risk_usd <= 0:
@@ -443,7 +626,20 @@ def _validate_open(
     return errors
 
 
-def decision_to_order(decision: ValidatedDecision, decision_at: datetime) -> OrderIntent:
+def decision_to_order(
+    decision: ValidatedDecision,
+    decision_at: datetime,
+    *,
+    managed_risk: bool = False,
+    atr: float | None = None,
+) -> OrderIntent:
+    if (
+        managed_risk
+        and decision.action.startswith("open_")
+        and (atr is None or not math.isfinite(atr) or atr <= 0)
+    ):
+        raise LlmDecisionError("managed-risk open requires a positive finite ATR")
+
     return OrderIntent(
         decision_at=decision_at,
         symbol=decision.symbol,
@@ -451,10 +647,11 @@ def decision_to_order(decision: ValidatedDecision, decision_at: datetime) -> Ord
         score=decision.confidence or 0.0,
         reason=f"validated LLM {decision.action}",
         leverage=decision.leverage or 1.0,
-        position_size_usd=decision.position_size_usd,
-        risk_usd=decision.risk_usd,
-        stop_loss=decision.stop_loss,
-        take_profit=decision.take_profit,
+        position_size_usd=None if managed_risk else decision.position_size_usd,
+        risk_usd=None if managed_risk else decision.risk_usd,
+        stop_loss=None if managed_risk else decision.stop_loss,
+        take_profit=None if managed_risk else decision.take_profit,
+        atr=atr if managed_risk else None,
     )
 
 

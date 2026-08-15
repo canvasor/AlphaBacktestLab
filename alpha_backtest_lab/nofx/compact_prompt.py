@@ -126,6 +126,10 @@ class CompactPromptBuilder:
             "average_rendered_chars": round(total_chars / rendered, 2) if rendered else 0.0,
         }
 
+    def latest_feature(self, symbol: str, timeframe: str) -> BarFeatures | None:
+        cached = self._feature_cache.get((symbol, timeframe))
+        return cached[1][-1] if cached and cached[1] else None
+
     def estimate_tokens(self, system_prompt: str, user_prompt: str, suffix: str = "") -> int:
         total_chars = len(system_prompt) + len(user_prompt) + len(suffix)
         return max(1, math.ceil(total_chars / self.config.chars_per_token_estimate))
