@@ -127,6 +127,8 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 
 真实模型回放必须显式使用网络 provider 和 `--execute-llm`。DeepSeek 官方兼容接口使用 `--provider openai`；Ollama Cloud 使用 `--provider ollama`，原生请求发送到 `/api/chat` 并把 thinking 模式映射为 `think: false/true`。`--max-provider-calls` 是实际 HTTP 尝试的硬上限，重试也占额度；`--max-decisions` 是正常结束的决策数上限。相同 provider、endpoint、model、thinking 模式、生成参数、system prompt 和 user prompt 使用独立 SQLite 缓存，权限为 `0600`。
 
+`--decision-cadence new-15m` 保持原始逐个 15m 决策点模式；`utc-daily` 仍流式推进全部行情和账户事件，但每个 UTC 日只在第一个有效决策点调用一次 policy。分阶段入口默认使用 `utc-daily`，并在任何网络调用前用只读索引计算可用日期上限。
+
 本轮 100 个 OOS prompt 的零网络审计结果：
 
 | 输入 | 平均字符 | 保守 token 估算 | 最大估算 |
@@ -154,6 +156,8 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 | behavior，累计 | 40/40 | 3,759.97 | 5,545 | 14 | 通过 |
 
 累计用量为 150,399 输入 token 和 5,406 输出 token。账户只完成 2 笔交易，最终权益 9,931.24，收益 -0.688%，最大回撤 0.688%，PF 0，2 倍成本收益 -0.837%。因此 provider、schema 和行为扩展 gate 已通过，但交易样本数、收益、PF 和成本压力部署 gate 均失败。可复现报告位于 `reports/nofx_llm_stages_ollama_v3/`。
+
+上述 40-call 批次使用 `new-15m`，决策集中在少数日期，只适合验证协议和输出行为。当前 OOS 从 2026-07-01 至 2026-07-17 只有 17 个 UTC 日，在每日最多一笔的约束下理论上最多 17 笔；新的 daily capacity gate 对 40 次计划返回 `insufficient_utc_days`，且不会创建缓存或调用 LLM。
 
 ## 6. 运行命令
 
@@ -252,17 +256,18 @@ Ollama provider 会把尾部 `/v1` 规范化为 Cloud host，再请求原生 `/a
   --output /tmp/nofx_counterfactual_llm_stage1.json
 ```
 
-推荐使用自动 gate 的分阶段入口。它先跑 10 次；只有有效率至少 98%、token 达标且没有 length 截断时，才复制第一阶段缓存并允许额外 30 次。第二阶段还要求至少产生一次有效开仓，否则停止：
+推荐使用自动 gate 的分阶段入口。默认 daily cadence 会先检查 OOS 是否至少覆盖计划所需的 40 个 UTC 日；不足时零网络调用停止。容量足够时先跑 10 次，只有样本数完整、有效率至少 98%、token 和原生响应遥测完整且没有 length 截断时，才复制第一阶段缓存并允许额外 30 次；第二阶段还要求至少产生一次有效开仓：
 
 ```bash
 .venv/bin/python scripts/run_nofx_llm_staged.py \
   --execute-llm \
   --output-dir reports/nofx_llm_stages \
   --provider ollama \
+  --decision-cadence utc-daily \
   --cache-dir /tmp/nofx_llm_stages
 ```
 
-每阶段都有独立报告和缓存，硬预算不会自动增加。若底层 provider 在达到正常决策上限前先耗尽 HTTP 尝试，统一入口仍以状态码 3 结束并写出报告。
+每阶段都有独立报告和缓存，硬预算不会自动增加。stage gate 要求实际决策数严格等于计划数；Ollama 还要求每个响应都有 `done=true`、合法 `done_reason` 和正数 token 计数。若 provider 先耗尽 HTTP 尝试，统一入口仍以状态码 3 结束并写出报告。
 
 完整测试：
 
@@ -290,6 +295,6 @@ Ollama provider 会把尾部 `/v1` 规范化为 Cloud host，再请求原生 `/a
 1. 冻结当前 Ollama schema/provider 基线，后续运行复用缓存并为每批设置独立 HTTP 硬预算。
 2. 接入独立交易所 15m K 线作为价格真值，量化 prompt K 线修订偏差。
 3. 根据 walk-forward 和两笔 LLM 止损的失败原因重新定义信号候选，不使用本轮验证窗调参。
-4. 在新的独立 OOS 时间切片扩充 LLM 研究，保持每日交易上限，不为凑样本放松账户风控。
+4. 先累计至少 40 个可用 UTC 日，再在新的独立 OOS 时间切片扩充 LLM 研究；保持每日交易上限，不为凑样本放松账户风控。
 5. 代码与 LLM 分别积累至少 30-50 笔独立验证交易且通过全部 gate 后，才开发持续模拟账户服务。
 6. 通过持续模拟盘后再设计 live signal，不复用 capture 代理请求线程执行回测或交易。

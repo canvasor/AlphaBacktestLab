@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Any, Iterable, Protocol
 
 import requests
@@ -400,11 +400,14 @@ def run_counterfactual(
     account_configs: dict[str, AccountConfig] | None = None,
     max_bars_per_series: int = 512,
     max_decision_requests: int | None = None,
+    decision_cadence: str = "new-15m",
 ) -> CounterfactualResult:
     if not policies:
         raise ValueError("at least one policy is required")
     if max_decision_requests is not None and max_decision_requests < 1:
         raise ValueError("max_decision_requests must be positive")
+    if decision_cadence not in {"new-15m", "utc-daily"}:
+        raise ValueError("decision_cadence must be 'new-15m' or 'utc-daily'")
     market = RollingMarketState(max_bars_per_series=max_bars_per_series)
     account_configs = account_configs or {}
     unknown_configs = set(account_configs) - set(policies)
@@ -420,6 +423,7 @@ def run_counterfactual(
     stopped_at_request_id = None
     last_at = None
 
+    last_decision_day = None
     for request in requests_iter:
         counters["requests_seen"] += 1
         last_at = request.created_at
@@ -443,6 +447,17 @@ def run_counterfactual(
         }
         if not update.decision_due:
             continue
+        decision_day = None
+        if decision_cadence == "utc-daily":
+            observed_at = request.created_at
+            decision_day = (
+                observed_at.astimezone(timezone.utc).date()
+                if observed_at.tzinfo is not None
+                else observed_at.date()
+            )
+            if decision_day == last_decision_day:
+                counters["decision_cadence_skips"] += 1
+                continue
         if (
             max_decision_requests is not None
             and counters["decision_requests"] >= max_decision_requests
@@ -450,6 +465,8 @@ def run_counterfactual(
             counters["decision_limit_reached"] = 1
             break
         counters["decision_requests"] += 1
+        if decision_day is not None:
+            last_decision_day = decision_day
         counters["last_decision_request_id"] = request.id
         outcomes: dict[str, PolicyOutcome] = {}
         try:
@@ -481,6 +498,7 @@ def run_counterfactual(
             "conflicting_candles": market.conflicting_candles,
             "max_bars_per_series": max_bars_per_series,
             "max_decision_requests": max_decision_requests,
+            "decision_cadence": decision_cadence,
         },
         stopped_reason=stopped_reason,
         stopped_at_request_id=stopped_at_request_id,

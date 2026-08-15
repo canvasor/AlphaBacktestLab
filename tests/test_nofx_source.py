@@ -48,6 +48,27 @@ class NofxRequestSourceTest(unittest.TestCase):
 
             self.assertEqual([1, 2, 3], [request.id for request in requests])
             self.assertEqual("2026-01-01T00:00:00+00:00", source.timestamp_at_fraction(0.7))
+            connection = sqlite3.connect(path)
+            connection.execute(
+                """
+                INSERT INTO proxy_llm_requests(
+                    id, created_at, request_id, prompt_hash, user_prompt,
+                    platform_name, agent_name
+                ) VALUES (4, '2026-01-02T00:00:00+00:00', '4', '4', 'prompt', 'Nofx', 'Kronos')
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            self.assertEqual(2, source.count_request_utc_days())
+            self.assertEqual(
+                1,
+                source.count_request_utc_days(start="2026-01-02T00:00:00+00:00"),
+            )
+            self.assertEqual(
+                1,
+                source.count_request_utc_days(end="2026-01-02T00:00:00+00:00"),
+            )
 
 
 if __name__ == "__main__":

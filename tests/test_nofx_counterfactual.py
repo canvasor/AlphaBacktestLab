@@ -125,6 +125,46 @@ class NofxCounterfactualTest(unittest.TestCase):
         self.assertEqual(1, result.data_stats["decision_limit_reached"])
         self.assertIsNone(result.stopped_reason)
 
+    def test_utc_daily_cadence_calls_once_per_day(self):
+        provider = ScriptedProvider()
+        next_day_prompt = (
+            prompt_at(1)
+            .replace("2026-07-17", "2026-07-18")
+            .replace("07-17", "07-18")
+        )
+        requests = [
+            replace(
+                request_with_prompt(prompt_at(1), 1),
+                created_at=datetime(2026, 7, 17, 13, 1, tzinfo=UTC),
+            ),
+            replace(
+                request_with_prompt(prompt_at(16), 2),
+                created_at=datetime(2026, 7, 17, 13, 16, tzinfo=UTC),
+            ),
+            replace(
+                request_with_prompt(next_day_prompt, 3),
+                created_at=datetime(2026, 7, 18, 13, 1, tzinfo=UTC),
+            ),
+        ]
+
+        result = run_counterfactual(
+            requests,
+            {"llm": LlmPolicy(provider, max_provider_calls=10)},
+            account_config=AccountConfig(fee_bps=0, slippage_bps=0),
+            decision_cadence="utc-daily",
+        )
+
+        self.assertEqual(2, len(provider.prompts))
+        self.assertEqual(2, result.data_stats["decision_requests"])
+        self.assertEqual(1, result.data_stats["decision_cadence_skips"])
+        self.assertEqual("utc-daily", result.data_stats["decision_cadence"])
+
+        with self.assertRaisesRegex(ValueError, "decision_cadence"):
+            run_counterfactual(
+                [],
+                {"llm": LlmPolicy(ScriptedProvider(), max_provider_calls=1)},
+                decision_cadence="hourly",
+            )
 
 if __name__ == "__main__":
     unittest.main()

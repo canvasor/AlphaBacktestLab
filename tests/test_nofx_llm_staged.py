@@ -5,7 +5,11 @@ import unittest
 from pathlib import Path
 
 from alpha_backtest_lab.nofx.llm import ReplayCache
-from scripts.run_nofx_llm_staged import _seed_stage2_cache, evaluate_report
+from scripts.run_nofx_llm_staged import (
+    _seed_stage2_cache,
+    evaluate_decision_capacity,
+    evaluate_report,
+)
 
 
 class NofxLlmStagedTest(unittest.TestCase):
@@ -113,6 +117,22 @@ class NofxLlmStagedTest(unittest.TestCase):
 
         self.assertFalse(gate["passed"])
         self.assertFalse(gate["checks"]["complete_provider_telemetry"])
+
+    def test_daily_capacity_gate_stops_before_undersized_batch(self):
+        daily = evaluate_decision_capacity(
+            "utc-daily",
+            available_utc_days=17,
+            requested_decisions=40,
+        )
+        all_updates = evaluate_decision_capacity(
+            "new-15m",
+            available_utc_days=None,
+            requested_decisions=40,
+        )
+
+        self.assertFalse(daily["passed"])
+        self.assertEqual(17, daily["available_utc_days_upper_bound"])
+        self.assertTrue(all_updates["passed"])
 
     def test_stage2_cache_merges_stage1_entries_when_resuming(self):
         with tempfile.TemporaryDirectory() as directory:

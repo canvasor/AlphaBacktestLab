@@ -11,6 +11,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from alpha_backtest_lab.nofx.source import NofxRequestSource
+
 COUNTERFACTUAL_SCRIPT = ROOT / "scripts" / "run_nofx_counterfactual.py"
 
 
@@ -23,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache-dir", default="/tmp/nofx_llm_stages")
     parser.add_argument("--provider", choices=("openai", "ollama"), default="ollama")
     parser.add_argument("--stage1-decisions", type=int, default=10)
+    parser.add_argument("--decision-cadence", choices=("new-15m", "utc-daily"), default="utc-daily")
     parser.add_argument("--stage2-additional-decisions", type=int, default=30)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--max-estimated-prompt-tokens", type=int, default=10_000)
@@ -37,9 +43,36 @@ def main() -> int:
         raise SystemExit("real LLM calls require explicit --execute-llm")
     if args.stage1_decisions < 1 or args.stage2_additional_decisions < 1:
         raise SystemExit("stage decision counts must be positive")
+    total_decisions = args.stage1_decisions + args.stage2_additional_decisions
+    available_utc_days = None
+    if args.decision_cadence == "utc-daily":
+        source = NofxRequestSource(args.db, batch_size=4)
+        split_at = source.timestamp_at_fraction(0.7)
+        available_utc_days = source.count_request_utc_days(start=split_at)
+    capacity_gate = evaluate_decision_capacity(
+        args.decision_cadence,
+        available_utc_days=available_utc_days,
+        requested_decisions=total_decisions,
+    )
     output_dir = Path(args.output_dir)
-    cache_dir = Path(args.cache_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if not capacity_gate["passed"]:
+        manifest = {
+            "provider": args.provider,
+            "decision_cadence": args.decision_cadence,
+            "capacity_gate": capacity_gate,
+            "stage1": None,
+            "stage2": None,
+            "expansion_gate": {
+                "passed": False,
+                "action": "insufficient_utc_days",
+            },
+        }
+        _write_manifest(output_dir / "manifest.json", manifest)
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        return 0
+
+    cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     stage1_report = output_dir / "stage1_schema.json"
@@ -54,6 +87,8 @@ def main() -> int:
     first = _load_report(stage1_report)
     stage1_gate = evaluate_report(first, require_open=False)
     manifest: dict[str, object] = {
+        "decision_cadence": args.decision_cadence,
+        "capacity_gate": capacity_gate,
         "provider": args.provider,
         "stage1": {
             "report": str(stage1_report),
@@ -71,7 +106,6 @@ def main() -> int:
     stage2_report = output_dir / "stage2_behavior.json"
     stage2_cache = cache_dir / "stage2_behavior.sqlite"
     _seed_stage2_cache(stage1_cache, stage2_cache)
-    total_decisions = args.stage1_decisions + args.stage2_additional_decisions
     _run_batch(
         args,
         decisions=total_decisions,
@@ -95,6 +129,25 @@ def main() -> int:
     _write_manifest(output_dir / "manifest.json", manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
+
+
+def evaluate_decision_capacity(
+    decision_cadence: str,
+    *,
+    available_utc_days: int | None,
+    requested_decisions: int,
+) -> dict[str, object]:
+    applies = decision_cadence == "utc-daily"
+    available = available_utc_days if applies else None
+    passed = not applies or (
+        available is not None and available >= requested_decisions
+    )
+    return {
+        "passed": passed,
+        "applies": applies,
+        "available_utc_days_upper_bound": available,
+        "requested_decisions": requested_decisions,
+    }
 
 
 def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[str, object]:
@@ -173,6 +226,8 @@ def _run_batch(
         "--window",
         "out-of-sample",
         "--db",
+        "--decision-cadence",
+        args.decision_cadence,
         args.db,
         "--batch-size",
         "4",

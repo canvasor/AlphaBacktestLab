@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Stop normally after this many policy decisions; provider budget remains a safety cap.",
     )
+    parser.add_argument(
+        "--decision-cadence",
+        choices=("new-15m", "utc-daily"),
+        default="new-15m",
+        help="Evaluate every eligible 15m update or only the first eligible update per UTC day.",
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-bars-per-series", type=int, default=512)
     parser.add_argument("--initial-equity", type=float, default=10_000.0)
@@ -190,6 +196,7 @@ def main() -> int:
             account_config=account,
             max_bars_per_series=args.max_bars_per_series,
             max_decision_requests=args.max_decisions,
+            decision_cadence=args.decision_cadence,
         )
     finally:
         if cache:
@@ -228,8 +235,11 @@ def main() -> int:
             "strategy_config": strategy.to_dict(),
             "account_config": asdict(account),
             "source_db_mode": "read-only/query-only",
-            "decision_cadence": "first request observing a newly completed 15m candle",
-            "resume": "rerun with identical arguments and cache; cached responses rebuild state without paid calls",
+            "decision_cadence": args.decision_cadence,
+            "resume": (
+                "rerun with identical arguments and cache; cached responses rebuild state "
+                "without paid calls"
+            ),
         },
         **body,
         "comparison": comparison,

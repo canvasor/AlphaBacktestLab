@@ -85,6 +85,34 @@ class NofxRequestSource:
         finally:
             conn.close()
 
+    def count_request_utc_days(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> int:
+        clauses = ["platform_name = ?", "agent_name = ?"]
+        params: list[object] = [self.platform_name, self.agent_name]
+        if start:
+            clauses.append("created_at >= ?")
+            params.append(start)
+        if end:
+            clauses.append("created_at < ?")
+            params.append(end)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                f"""
+                SELECT count(DISTINCT date(created_at))
+                FROM proxy_llm_requests INDEXED BY idx_proxy_llm_agent_time
+                WHERE {' AND '.join(clauses)}
+                """,
+                params,
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+
     def timestamp_at_fraction(self, fraction: float) -> str | None:
         if not 0.0 <= fraction <= 1.0:
             raise ValueError("fraction must be between 0 and 1")
