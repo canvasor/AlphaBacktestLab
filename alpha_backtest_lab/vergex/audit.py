@@ -10,6 +10,7 @@ from typing import Any, Iterable
 
 from alpha_backtest_lab.capture import CapturedRequest
 
+from .parser import VergexPromptError, parse_vergex_prompt
 from .source import VergexRequestSource
 
 
@@ -37,12 +38,16 @@ def audit_vergex_agents(
     start: str | None = None,
     end: str | None = None,
     max_samples_per_agent: int | None = None,
+    sampling: str = "daily",
+    max_requests_per_agent: int | None = None,
     batch_size: int = 4,
     git_commit: str | None = None,
 ) -> dict[str, Any]:
     agent_names = tuple(agents)
     if not agent_names:
         raise ValueError("at least one agent is required")
+    if sampling not in {"daily", "all"}:
+        raise ValueError("sampling must be 'daily' or 'all'")
     sources = [
         VergexRequestSource(db_path, agent_name=agent, batch_size=batch_size)
         for agent in agent_names
@@ -50,12 +55,22 @@ def audit_vergex_agents(
     database = sources[0].database_identity()
     reports: dict[str, Any] = {}
     for source in sources:
-        requests = source.iter_daily_samples(
-            start=start,
-            end=end,
-            limit=max_samples_per_agent,
-            include_response=True,
-        )
+        if sampling == "daily":
+            requests = source.iter_daily_samples(
+                start=start,
+                end=end,
+                limit=max_samples_per_agent,
+                include_response=True,
+            )
+        else:
+            requests = source.iter_requests(
+                start=start,
+                end=end,
+                limit=max_requests_per_agent,
+                include_system_prompt=True,
+                include_raw_request=True,
+                include_response=True,
+            )
         reports[source.agent_name] = _audit_requests(requests, coverage=source.coverage())
     return {
         "schema_version": AUDIT_SCHEMA_VERSION,
@@ -67,8 +82,9 @@ def audit_vergex_agents(
             "agents": list(agent_names),
             "start": start,
             "end": end,
-            "sampling": "first request per UTC day",
+            "sampling": "first request per UTC day" if sampling == "daily" else "all requests",
             "max_samples_per_agent": max_samples_per_agent,
+            "max_requests_per_agent": max_requests_per_agent,
             "body_batch_size": batch_size,
         },
         "read_policy": {
@@ -141,9 +157,20 @@ def _audit_requests(
     request_json_valid = 0
     response_json_valid = 0
     capture_errors = 0
+    parser_valid = 0
+    parser_errors: Counter[str] = Counter()
+    prompt_versions: Counter[str] = Counter()
+    timeframe_sets: Counter[str] = Counter()
+    candidate_counts: list[int] = []
+    ohlc_rounding_repairs = 0
     samples: list[dict[str, Any]] = []
+    error_records = 0
+    first_request_id: int | None = None
+    last_request_id: int | None = None
 
     for request in requests:
+        first_request_id = first_request_id or request.id
+        last_request_id = request.id
         system_hash = _sha256_text(request.system_prompt)
         system_versions[system_hash] += 1
         endpoints[request.endpoint] += 1
@@ -185,27 +212,54 @@ def _audit_requests(
             except (AuditJsonError, json.JSONDecodeError) as exc:
                 response_error = str(exc)
 
-        samples.append(
-            {
-                "id": request.id,
-                "created_at": request.created_at.isoformat(),
-                "request_id": request.request_id,
-                "prompt_hash": request.prompt_hash,
-                "system_prompt_sha256": system_hash,
-                "tools_schema_sha256": tools_hash,
-                "request_json_error": request_error,
-                "response_json_error": response_error,
-                "capture_error": request.error,
-            }
-        )
+        parser_error: str | None = None
+        try:
+            snapshot = parse_vergex_prompt(request)
+            parser_valid += 1
+            prompt_versions[snapshot.prompt_version] += 1
+            candidate_counts.append(len(snapshot.symbols))
+            for symbol in snapshot.symbols.values():
+                timeframe_sets[",".join(sorted(symbol.timeframes))] += 1
+                ohlc_rounding_repairs += int(symbol.metadata.get("ohlc_rounding_repairs", 0))
+        except VergexPromptError as exc:
+            parser_error = str(exc)
+            parser_errors[exc.code] += 1
 
-    sample_count = len(samples)
+        record = {
+            "id": request.id,
+            "created_at": request.created_at.isoformat(),
+            "request_id": request.request_id,
+            "prompt_hash": request.prompt_hash,
+            "system_prompt_sha256": system_hash,
+            "tools_schema_sha256": tools_hash,
+            "request_json_error": request_error,
+            "response_json_error": response_error,
+            "parser_error": parser_error,
+            "capture_error": request.error,
+        }
+        has_error = any((request_error, response_error, parser_error, request.error))
+        if len(samples) < 512 or (has_error and error_records < 512):
+            samples.append(record)
+            error_records += int(has_error)
+
+    sample_count = sum(system_versions.values())
     return {
         "coverage": coverage,
         "sample_count": sample_count,
+        "first_request_id": first_request_id,
+        "last_request_id": last_request_id,
+        "records_in_report": len(samples),
+        "records_truncated": max(0, sample_count - len(samples)),
         "request_json_valid": request_json_valid,
         "response_json_valid": response_json_valid,
         "capture_errors": capture_errors,
+        "parser_valid": parser_valid,
+        "parser_valid_ratio": parser_valid / sample_count if sample_count else 0.0,
+        "parser_errors": dict(sorted(parser_errors.items())),
+        "prompt_versions": dict(sorted(prompt_versions.items())),
+        "candidate_count": _distribution(candidate_counts),
+        "ohlc_rounding_repairs": ohlc_rounding_repairs,
+        "timeframe_sets": dict(sorted(timeframe_sets.items())),
         "protocols": dict(sorted(protocols.items())),
         "endpoints": dict(sorted(endpoints.items())),
         "requested_models": dict(sorted(models.items())),

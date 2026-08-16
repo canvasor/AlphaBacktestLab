@@ -35,6 +35,11 @@ class VergexAuditTest(unittest.TestCase):
             self.assertEqual([1, 3], manifest["agents"]["ai500"]["sample_request_ids"])
             self.assertEqual(64, len(manifest["manifest_sha256"]))
 
+            full_report = audit_vergex_agents(
+                path, agents=["ai500"], batch_size=1, sampling="all"
+            )
+            self.assertEqual(3, full_report["agents"]["ai500"]["sample_count"])
+
     def test_manifest_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "manifest.json"

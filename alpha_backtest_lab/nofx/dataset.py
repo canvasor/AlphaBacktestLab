@@ -1,25 +1,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
+from alpha_backtest_lab.market.models import MarketDataset
+
 from .models import Candle, DatasetStats, NofxRequest
 from .parser import NofxPromptError, parse_nofx_prompt
-
-
-@dataclass(frozen=True)
-class MarketDataset:
-    candles: dict[tuple[str, str], tuple[Candle, ...]]
-    stats: DatasetStats
-
-    @property
-    def symbols(self) -> tuple[str, ...]:
-        return tuple(sorted({symbol for symbol, _timeframe in self.candles}))
-
-    def series(self, symbol: str, timeframe: str = "15m") -> tuple[Candle, ...]:
-        return self.candles.get((symbol.upper(), timeframe.lower()), ())
 
 
 def build_market_dataset(requests: Iterable[NofxRequest]) -> MarketDataset:

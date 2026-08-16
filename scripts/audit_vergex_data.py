@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start", help="Inclusive ISO-8601 capture timestamp.")
     parser.add_argument("--end", help="Exclusive ISO-8601 capture timestamp.")
     parser.add_argument("--max-samples-per-agent", type=int)
+    parser.add_argument("--all-requests", action="store_true", help="Stream every matching request body.")
+    parser.add_argument("--max-requests-per-agent", type=int)
     parser.add_argument("--sample-per-day", type=int, default=1, choices=[1])
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--output", help="Optional JSON report path.")
@@ -42,6 +44,8 @@ def main() -> int:
         start=args.start,
         end=args.end,
         max_samples_per_agent=args.max_samples_per_agent,
+        sampling="all" if args.all_requests else "daily",
+        max_requests_per_agent=args.max_requests_per_agent,
         batch_size=args.batch_size,
         git_commit=_git_commit(),
     )
@@ -50,6 +54,8 @@ def main() -> int:
     if args.output:
         write_json_artifact(args.output, report)
     if args.manifest:
+        if args.all_requests:
+            raise ValueError("immutable capture manifests require daily sampling")
         write_json_artifact(args.manifest, build_capture_manifest(report), refuse_overwrite=True)
     return 0
 
