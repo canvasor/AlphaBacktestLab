@@ -12,6 +12,9 @@ AI500_PROFILE = AgentProfile(
     decision_delay_minutes=20,
     long_only=False,
     strategy_name="ai500_reversal_v1",
+    metadata={
+        "primary_system_prompt_sha256": "a52b7da1922c00c8b4366015a02a23d22433eb3f91ae79e3f61085f00b96808f"
+    },
 )
 
 NEXUS_PROFILE = AgentProfile(
@@ -23,6 +26,9 @@ NEXUS_PROFILE = AgentProfile(
     decision_delay_minutes=10,
     long_only=True,
     strategy_name="nexus_trend_v1",
+    metadata={
+        "primary_system_prompt_sha256": "e1c31ef7c238b732bf6f8f320ddd20564a4243ed02bdfb6b1117f431b435b8b1"
+    },
 )
 
 PROFILES = {profile.agent_name: profile for profile in (AI500_PROFILE, NEXUS_PROFILE)}

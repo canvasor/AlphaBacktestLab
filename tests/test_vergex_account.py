@@ -158,6 +158,90 @@ class VergexPortfolioAccountTest(unittest.TestCase):
         self.assertAlmostEqual(0.1, position.quantity)
         self.assertEqual("model_reduce", account.trades[-1].exit_reason)
 
+    def test_position_order_waits_for_its_own_symbol_bar(self):
+        account = PortfolioAccount(
+            PortfolioConfig(fee_bps=0, slippage_bps=0, execution_timeframe="5m", risk_fraction=0.01)
+        )
+        first = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+        account.submit(open_action(), decision_at=first, decision_id="open", sequence=0)
+        account.advance(
+            completed_bars=(bar(5, low=99.5),),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 6, tzinfo=UTC),
+        )
+        position = next(iter(account.positions.values()))
+        close = VergexAction(
+            name="close_position",
+            call_id="close",
+            symbol="BTCUSDT",
+            side="long",
+            position_id=position.position_id,
+        )
+        account.submit(
+            close,
+            decision_at=datetime(2026, 1, 1, 0, 6, tzinfo=UTC),
+            decision_id="close",
+            sequence=0,
+        )
+
+        account.advance(
+            completed_bars=(bar(10, symbol="ETHUSDT", open_price=1),),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 11, tzinfo=UTC),
+        )
+        self.assertIn(position.position_id, account.positions)
+        account.advance(
+            completed_bars=(bar(10, open_price=101),),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 11, tzinfo=UTC),
+        )
+
+        self.assertNotIn(position.position_id, account.positions)
+        self.assertEqual(101, account.trades[-1].exit_price)
+
+    def test_closes_position_after_market_data_gap(self):
+        account = PortfolioAccount(
+            PortfolioConfig(
+                fee_bps=0,
+                slippage_bps=0,
+                execution_timeframe="5m",
+                risk_fraction=0.01,
+                max_position_data_gap_minutes=30,
+            )
+        )
+        decision_at = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+        account.submit(open_action(), decision_at=decision_at, decision_id="open", sequence=0)
+        account.advance(
+            completed_bars=(bar(5, low=99.5),),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 6, tzinfo=UTC),
+        )
+
+        account.advance(
+            completed_bars=(),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 41, tzinfo=UTC),
+        )
+
+        self.assertFalse(account.positions)
+        self.assertEqual("data_gap_exit", account.trades[-1].exit_reason)
+
+    def test_expires_order_when_symbol_has_no_future_market(self):
+        account = PortfolioAccount(
+            PortfolioConfig(fee_bps=0, slippage_bps=0, execution_timeframe="5m")
+        )
+        decision_at = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+        account.submit(open_action(), decision_at=decision_at, decision_id="open", sequence=0)
+
+        account.advance(
+            completed_bars=(),
+            mark_prices={},
+            as_of=datetime(2026, 1, 1, 0, 22, tzinfo=UTC),
+        )
+
+        self.assertFalse(account.pending_orders)
+        self.assertEqual("order_expired_without_market", account.events[-1]["reason"])
+
     def test_rechecks_minimum_quantity_at_fill(self):
         account = PortfolioAccount(
             PortfolioConfig(fee_bps=0, slippage_bps=0, execution_timeframe="5m", risk_fraction=0.01)

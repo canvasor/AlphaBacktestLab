@@ -107,6 +107,26 @@ class VergexParserTest(unittest.TestCase):
         self.assertEqual(10.5, market.timeframes["5m"].candles[0].high)
         self.assertEqual(3, market.metadata["ohlc_rounding_repairs"])
 
+    def test_parses_funding_oi_and_netflow_tables_by_symbol(self):
+        auxiliary = """
+#### Funding Rates
+| Symbol | Rate | Interval |
+| BTCUSDT | -0.010000% | 8h |
+#### Open Interest
+| Symbol | OI | OI (USDT) | 1H Chg | 4H Chg |
+| BTCUSDT | 100 | 1060 | +2.00% | -1.00% |
+#### Institution Netflow
+| Symbol | 5M | 1H | 4H |
+| BTCUSDT | 50 | -100 | -200 |
+"""
+        rendered = prompt().replace("\n## Your Task", auxiliary + "\n## Your Task")
+        market = parse_vergex_prompt(request(rendered)).symbols["BTCUSDT"]
+
+        self.assertEqual(-0.0001, market.funding_rate)
+        self.assertEqual(100, market.open_interest_latest)
+        self.assertEqual(0.02, market.metadata["open_interest_changes_pct"]["1H"])
+        self.assertEqual(50, market.metadata["institution_netflow"]["5M"])
+
 
 if __name__ == "__main__":
     unittest.main()

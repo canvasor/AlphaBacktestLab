@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+import math
+import statistics
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import datetime
+
+from alpha_backtest_lab.market import Candle, MarketDataset, RollingMarketState
+from alpha_backtest_lab.nofx.indicators import BarFeatures, build_features
+
+from .account import PortfolioSnapshot
+from .actions import VergexAction
+from .models import AgentProfile, VergexSnapshot, VergexSymbolSnapshot
+
+
+@dataclass(frozen=True)
+class Ai500StrategyConfig:
+    rsi_overbought: float = 70.0
+    rsi_oversold: float = 30.0
+    volume_ratio: float = 1.5
+    wick_body_ratio: float = 2.0
+    bollinger_period: int = 20
+    bollinger_stddev: float = 2.0
+    oi_change_threshold: float = 0.02
+    atr_stop_multiple: float = 0.8
+    reward_risk: float = 2.0
+    leverage: float = 2.0
+    risk_fraction: float = 0.005
+    risk_sizing_buffer: float = 0.95
+    max_notional_fraction: float = 0.5
+
+
+@dataclass(frozen=True)
+class NexusStrategyConfig:
+    atr_stop_multiple: float = 1.0
+    leverage: float = 2.0
+    risk_fraction: float = 0.005
+    risk_sizing_buffer: float = 0.95
+    max_notional_fraction: float = 0.5
+
+
+class VergexCodePolicy:
+    name = "code"
+
+    def __init__(
+        self,
+        profile: AgentProfile,
+        *,
+        ai500_config: Ai500StrategyConfig | None = None,
+        nexus_config: NexusStrategyConfig | None = None,
+    ) -> None:
+        self.profile = profile
+        if profile.agent_name == "ai500":
+            self.strategy: Ai500ReversalStrategy | NexusTrendStrategy = Ai500ReversalStrategy(
+                ai500_config
+            )
+        else:
+            self.strategy = NexusTrendStrategy(nexus_config)
+        self._counters: Counter[str] = Counter()
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        self._counters["decision_requests"] += 1
+        actions = self.strategy.decide(snapshot, account, market)
+        if actions:
+            for action in actions:
+                self._counters[action.name] += 1
+        else:
+            self._counters["watch"] += 1
+        return actions
+
+    def config(self) -> dict[str, object]:
+        return {
+            "strategy": self.profile.strategy_name,
+            "parameters": asdict(self.strategy.config),
+        }
+
+    def stats(self) -> dict[str, object]:
+        return {**self.config(), **dict(self._counters)}
+
+
+class Ai500ReversalStrategy:
+    def __init__(self, config: Ai500StrategyConfig | None = None) -> None:
+        self.config = config or Ai500StrategyConfig()
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        dataset = market.to_dataset()
+        if account.pending_orders:
+            return ()
+        exit_action = _ai500_exit(account, dataset)
+        if exit_action is not None:
+            return (exit_action,)
+        held = {position.symbol for position in account.positions}
+        candidates: list[tuple[int, float, str, str, list[str]]] = []
+        for symbol, market_snapshot in snapshot.symbols.items():
+            if symbol in held or symbol in snapshot.excluded_symbols:
+                continue
+            signal = self._signal(symbol, market_snapshot, dataset)
+            if signal is not None:
+                side, conditions = signal
+                candidates.append(
+                    (
+                        len(conditions),
+                        market_snapshot.ai500_score or 0.0,
+                        symbol,
+                        side,
+                        conditions,
+                    )
+                )
+        if not candidates:
+            return ()
+        _count, _score, symbol, side, conditions = max(candidates)
+        action = self._entry_action(
+            symbol=symbol,
+            side=side,
+            reasons=conditions,
+            market_snapshot=snapshot.symbols[symbol],
+            dataset=dataset,
+            account=account,
+        )
+        return (action,) if action else ()
+
+    def _signal(
+        self,
+        symbol: str,
+        snapshot: VergexSymbolSnapshot,
+        dataset: MarketDataset,
+    ) -> tuple[str, list[str]] | None:
+        decision_bars = dataset.series(symbol, "15m")
+        one_hour = dataset.series(symbol, "1h")
+        four_hour = dataset.series(symbol, "4h")
+        if min(len(decision_bars), len(one_hour), len(four_hour)) < 20:
+            return None
+        decision_features = build_features(decision_bars)
+        one_features = build_features(one_hour)
+        four_features = build_features(four_hour)
+        current = decision_bars[-1]
+        previous = decision_bars[-2]
+        feature = decision_features[-1]
+        rsi_values = [item.rsi14 for item in (one_features[-1], four_features[-1]) if item.rsi14 is not None]
+        bullish = current.close > current.open
+        bearish = current.close < current.open
+
+        top: list[str] = []
+        bottom: list[str] = []
+        if rsi_values and max(rsi_values) >= self.config.rsi_overbought and bearish:
+            top.append("rsi_reversal")
+        if rsi_values and min(rsi_values) <= self.config.rsi_oversold and bullish:
+            bottom.append("rsi_reversal")
+        body = max(abs(current.close - current.open), current.close * 1e-6)
+        volume_ratio = current.volume / feature.volume_sma20 if feature.volume_sma20 else 0.0
+        previous_midpoint = (previous.open + previous.close) / 2.0
+        upper_wick = current.high - max(current.open, current.close)
+        lower_wick = min(current.open, current.close) - current.low
+        if (
+            volume_ratio >= self.config.volume_ratio
+            and upper_wick / body >= self.config.wick_body_ratio
+            and current.close < previous_midpoint
+        ):
+            top.append("volume_upper_wick")
+        if (
+            volume_ratio >= self.config.volume_ratio
+            and lower_wick / body >= self.config.wick_body_ratio
+            and current.close > previous_midpoint
+        ):
+            bottom.append("volume_lower_wick")
+        band_signal = _bollinger_reentry(
+            decision_bars,
+            feature,
+            period=self.config.bollinger_period,
+            deviations=self.config.bollinger_stddev,
+        )
+        if band_signal == "short":
+            top.append("bollinger_ema_reentry")
+        elif band_signal == "long":
+            bottom.append("bollinger_ema_reentry")
+        oi_changes = snapshot.metadata.get("open_interest_changes_pct", {})
+        if isinstance(oi_changes, dict):
+            oi_rising = max((float(oi_changes.get(key, 0.0)) for key in ("1H", "4H")), default=0.0)
+            if oi_rising >= self.config.oi_change_threshold and current.close <= previous.close:
+                top.append("oi_price_divergence")
+        netflow = snapshot.metadata.get("institution_netflow", {})
+        if isinstance(netflow, dict):
+            short_flow = float(netflow.get("5M", netflow.get("15M", 0.0)))
+            long_flow = float(netflow.get("1H", netflow.get("4H", 0.0)))
+            if short_flow > 0 >= long_flow:
+                bottom.append("netflow_turn")
+        if len(top) >= 2 and len(top) >= len(bottom):
+            return "short", top
+        if len(bottom) >= 2:
+            return "long", bottom
+        return None
+
+    def _entry_action(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        reasons: list[str],
+        market_snapshot: VergexSymbolSnapshot,
+        dataset: MarketDataset,
+        account: PortfolioSnapshot,
+    ) -> VergexAction | None:
+        price = market_snapshot.current_price
+        bars = dataset.series(symbol, "15m")
+        features = build_features(bars)
+        if price is None or not features or features[-1].atr14 is None:
+            return None
+        atr = float(features[-1].atr14)
+        recent = bars[-4:]
+        if side == "long":
+            structure = min(bar.low for bar in recent)
+            stop = min(structure, price - atr * self.config.atr_stop_multiple)
+            risk_distance = price - stop
+            target = price + risk_distance * self.config.reward_risk
+            name = "open_long"
+        else:
+            structure = max(bar.high for bar in recent)
+            stop = max(structure, price + atr * self.config.atr_stop_multiple)
+            risk_distance = stop - price
+            target = price - risk_distance * self.config.reward_risk
+            name = "open_short"
+        quantity = _risk_quantity(
+            equity=account.equity,
+            price=price,
+            risk_distance=risk_distance,
+            risk_fraction=self.config.risk_fraction * self.config.risk_sizing_buffer,
+            max_notional_fraction=self.config.max_notional_fraction,
+        )
+        if quantity <= 0 or price * quantity < (market_snapshot.min_order_notional or 0.0):
+            return None
+        return VergexAction(
+            name=name,
+            call_id=f"code-{symbol}-{side}",
+            symbol=symbol,
+            quantity=quantity,
+            quantity_type="COINS",
+            leverage=self.config.leverage,
+            stop_loss=stop,
+            take_profit=target,
+            confidence=min(100, len(reasons) * 25),
+            reasoning="+".join(reasons)[:100],
+            take_profit_fraction=0.5,
+        )
+
+
+class NexusTrendStrategy:
+    def __init__(self, config: NexusStrategyConfig | None = None) -> None:
+        self.config = config or NexusStrategyConfig()
+        self._last_entry_signal: dict[str, datetime] = {}
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        dataset = market.to_dataset()
+        if account.pending_orders:
+            return ()
+        for position in account.positions:
+            bars = dataset.series(position.symbol, "1h")
+            features = build_features(bars)
+            if len(features) < 2:
+                continue
+            latest = features[-1]
+            bearish = latest.candle.close < latest.candle.open
+            trend_broken = (
+                latest.ema20 is not None and latest.candle.close < latest.ema20
+            )
+            if bearish or trend_broken:
+                return (
+                    VergexAction(
+                        name="close_position",
+                        call_id=f"code-close-{position.position_id}",
+                        symbol=position.symbol,
+                        side=position.side,
+                        position_id=position.position_id,
+                        reasoning="1h_bearish" if bearish else "1h_trend_broken",
+                    ),
+                )
+        held = {position.symbol for position in account.positions}
+        ranked = sorted(
+            snapshot.symbols.values(),
+            key=lambda item: (item.ai500_score or 0.0, item.symbol),
+            reverse=True,
+        )
+        for market_snapshot in ranked:
+            if market_snapshot.symbol in held or market_snapshot.symbol in snapshot.excluded_symbols:
+                continue
+            action = self._entry(market_snapshot, dataset, account)
+            if action is not None:
+                return (action,)
+        return ()
+
+    def _entry(
+        self,
+        snapshot: VergexSymbolSnapshot,
+        dataset: MarketDataset,
+        account: PortfolioSnapshot,
+    ) -> VergexAction | None:
+        bars = dataset.series(snapshot.symbol, "1h")
+        features = build_features(bars)
+        if len(features) < 2 or snapshot.current_price is None:
+            return None
+        latest = features[-1]
+        previous = features[-2]
+        if self._last_entry_signal.get(snapshot.symbol) == latest.candle.timestamp:
+            return None
+        if (
+            latest.ema20 is None
+            or previous.ema20 is None
+            or latest.atr14 is None
+            or latest.candle.close <= latest.candle.open
+            or latest.candle.close <= latest.ema20
+            or latest.ema20 <= previous.ema20
+        ):
+            return None
+        price = snapshot.current_price
+        structure = min(bar.low for bar in bars[-3:])
+        stop = min(structure, price - latest.atr14 * self.config.atr_stop_multiple)
+        risk_distance = price - stop
+        quantity = _risk_quantity(
+            equity=account.equity,
+            price=price,
+            risk_distance=risk_distance,
+            risk_fraction=self.config.risk_fraction * self.config.risk_sizing_buffer,
+            max_notional_fraction=self.config.max_notional_fraction,
+        )
+        if quantity <= 0 or price * quantity < (snapshot.min_order_notional or 0.0):
+            return None
+        self._last_entry_signal[snapshot.symbol] = latest.candle.timestamp
+        return VergexAction(
+            name="open_long",
+            call_id=f"code-{snapshot.symbol}-long",
+            symbol=snapshot.symbol,
+            quantity=quantity,
+            quantity_type="COINS",
+            leverage=self.config.leverage,
+            stop_loss=stop,
+            reasoning="1h_bullish_ema20_up",
+        )
+
+
+def _ai500_exit(account: PortfolioSnapshot, dataset: MarketDataset) -> VergexAction | None:
+    for position in account.positions:
+        bars = dataset.series(position.symbol, "1h")
+        features = build_features(bars)
+        if not features or features[-1].ema20 is None:
+            continue
+        latest = features[-1]
+        reverse = (
+            position.side == "long"
+            and latest.candle.close < latest.candle.open
+            and latest.candle.close < latest.ema20
+        ) or (
+            position.side == "short"
+            and latest.candle.close > latest.candle.open
+            and latest.candle.close > latest.ema20
+        )
+        if reverse:
+            return VergexAction(
+                name="close_position",
+                call_id=f"code-close-{position.position_id}",
+                symbol=position.symbol,
+                side=position.side,
+                position_id=position.position_id,
+                reasoning="1h_structure_reversal",
+            )
+    return None
+
+
+def _bollinger_reentry(
+    bars: tuple[Candle, ...],
+    feature: BarFeatures,
+    *,
+    period: int,
+    deviations: float,
+) -> str | None:
+    if len(bars) < period + 1 or feature.ema20 is None:
+        return None
+    previous_window = [bar.close for bar in bars[-period - 1 : -1]]
+    current_window = [bar.close for bar in bars[-period:]]
+    previous_mean = statistics.fmean(previous_window)
+    current_mean = statistics.fmean(current_window)
+    previous_std = statistics.pstdev(previous_window)
+    current_std = statistics.pstdev(current_window)
+    previous_close = bars[-2].close
+    current_close = bars[-1].close
+    if (
+        previous_close > previous_mean + deviations * previous_std
+        and current_close < current_mean + deviations * current_std
+        and current_close < feature.ema20
+    ):
+        return "short"
+    if (
+        previous_close < previous_mean - deviations * previous_std
+        and current_close > current_mean - deviations * current_std
+        and current_close > feature.ema20
+    ):
+        return "long"
+    return None
+
+
+def _risk_quantity(
+    *,
+    equity: float,
+    price: float,
+    risk_distance: float,
+    risk_fraction: float,
+    max_notional_fraction: float,
+) -> float:
+    if not all(math.isfinite(value) and value > 0 for value in (equity, price, risk_distance)):
+        return 0.0
+    by_risk = equity * risk_fraction / risk_distance
+    by_notional = equity * max_notional_fraction / price
+    return min(by_risk, by_notional)

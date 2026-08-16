@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Iterable
 
-from alpha_backtest_lab.market import Candle
+from alpha_backtest_lab.market import TIMEFRAME_MINUTES, Candle
 
 from .actions import VergexAction
 
@@ -26,6 +26,7 @@ class PortfolioConfig:
     execution_delay_bars: int = 0
     max_pending_bars: int = 3
     require_stop_loss: bool = True
+    max_position_data_gap_minutes: int = 60
 
 
 @dataclass
@@ -109,6 +110,8 @@ class PortfolioAccount:
             raise ValueError("position limits must be positive")
         if self.config.execution_delay_bars < 0 or self.config.max_pending_bars < 1:
             raise ValueError("invalid execution timing")
+        if self.config.max_position_data_gap_minutes <= 0:
+            raise ValueError("max_position_data_gap_minutes must be positive")
         self.balance = self.config.initial_equity
         self.positions: dict[str, PortfolioPosition] = {}
         self.pending_orders: dict[str, PortfolioOrder] = {}
@@ -116,6 +119,7 @@ class PortfolioAccount:
         self.events: list[dict[str, object]] = []
         self.equity_curve: list[tuple[datetime, float]] = []
         self._last_prices: dict[str, float] = {}
+        self._last_market_at: dict[str, datetime] = {}
         self._new_positions_by_decision: Counter[str] = Counter()
         self._closed_position_ids: set[str] = set()
 
@@ -208,9 +212,13 @@ class PortfolioAccount:
                 position.bars_held += 1
                 self._process_protection(position, bar)
             self._last_prices[bar.symbol] = bar.close
+            self._last_market_at[bar.symbol] = bar.close_time
         for symbol, price in mark_prices.items():
             if math.isfinite(price) and price > 0:
                 self._last_prices[symbol] = price
+                self._last_market_at[symbol] = as_of
+        self._expire_stale_orders(as_of)
+        self._close_data_gaps(as_of)
         snapshot = self.snapshot(as_of)
         self.equity_curve.append((as_of, snapshot.equity))
         return snapshot
@@ -303,8 +311,7 @@ class PortfolioAccount:
             (
                 order
                 for order in self.pending_orders.values()
-                if order.action.symbol == bar.symbol
-                or order.action.position_id in self.positions
+                if self._order_matches_symbol(order, bar.symbol)
             ),
             key=lambda order: (order.action.priority, order.sequence, order.order_id),
         )
@@ -323,6 +330,12 @@ class PortfolioAccount:
                 continue
             self._execute_order(order, bar)
             self.pending_orders.pop(order.order_id, None)
+
+    def _order_matches_symbol(self, order: PortfolioOrder, symbol: str) -> bool:
+        if order.action.symbol is not None:
+            return order.action.symbol == symbol
+        position = self.positions.get(str(order.action.position_id))
+        return position is not None and position.symbol == symbol
 
     def _execute_order(self, order: PortfolioOrder, bar: Candle) -> None:
         action = order.action
@@ -618,6 +631,29 @@ class PortfolioAccount:
     def _reject_order(self, order: PortfolioOrder, at: datetime, reason: str) -> None:
         self.pending_orders.pop(order.order_id, None)
         self._reject(at, order.action, reason)
+
+    def _expire_stale_orders(self, as_of: datetime) -> None:
+        timeframe_minutes = TIMEFRAME_MINUTES[self.config.execution_timeframe]
+        maximum_age = timedelta(
+            minutes=timeframe_minutes
+            * (self.config.max_pending_bars + self.config.execution_delay_bars + 1)
+        )
+        for order in list(self.pending_orders.values()):
+            if as_of - order.submitted_at > maximum_age:
+                self._reject_order(order, as_of, "order_expired_without_market")
+
+    def _close_data_gaps(self, as_of: datetime) -> None:
+        maximum_gap = timedelta(minutes=self.config.max_position_data_gap_minutes)
+        for position in list(self.positions.values()):
+            last_seen = self._last_market_at.get(position.symbol, position.opened_at)
+            if as_of - last_seen > maximum_gap:
+                self._close_quantity(
+                    position,
+                    position.quantity,
+                    self._last_prices.get(position.symbol, position.entry_price),
+                    as_of,
+                    "data_gap_exit",
+                )
 
     def _reject(self, at: datetime, action: VergexAction, reason: str) -> bool:
         self._event(at, "order_rejected", action=action.name, symbol=action.symbol, reason=reason)

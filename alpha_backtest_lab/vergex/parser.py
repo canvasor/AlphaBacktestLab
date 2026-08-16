@@ -176,14 +176,35 @@ def _parse_symbol(
         )
     if not timeframes:
         raise VergexPromptError("missing_timeframes", symbol)
+    funding_row = _parse_h4_table_row(section, "Funding Rates", symbol)
+    oi_row = _parse_h4_table_row(section, "Open Interest", symbol)
+    netflow_row = _parse_h4_table_row(section, "Institution Netflow", symbol)
+    funding_rate = _percent_value(funding_row.get("Rate")) if funding_row else None
+    oi_latest = _optional_table_float(oi_row.get("OI")) if oi_row else None
+    oi_notional = _optional_table_float(oi_row.get("OI (USDT)")) if oi_row else None
+    oi_changes = {
+        key.removesuffix(" Chg"): value
+        for key, raw in oi_row.items()
+        if key.endswith(" Chg") and (value := _percent_value(raw)) is not None
+    }
+    netflow = {
+        key: value
+        for key, raw in netflow_row.items()
+        if key != "Symbol" and (value := _optional_table_float(raw)) is not None
+    }
     return VergexSymbolSnapshot(
         symbol=symbol,
         current_price=current_price,
-        open_interest_latest=None,
+        open_interest_latest=oi_latest,
         open_interest_average=None,
-        funding_rate=None,
+        funding_rate=funding_rate,
         timeframes=timeframes,
-        metadata={"ohlc_rounding_repairs": rounding_repairs},
+        metadata={
+            "ohlc_rounding_repairs": rounding_repairs,
+            "open_interest_notional": oi_notional,
+            "open_interest_changes_pct": oi_changes,
+            "institution_netflow": netflow,
+        },
         ai500_score=score,
         min_order_notional=min_notional,
         min_order_quantity=min_quantity,
@@ -309,10 +330,34 @@ def _parse_optional_table_section(text: str, heading: str) -> tuple[dict[str, st
         return ()
     headers = rows[0]
     result: list[dict[str, str]] = []
-    for row in rows[2:]:
-        if len(row) == len(headers):
+    for row in rows[1:]:
+        if len(row) == len(headers) and not _is_separator_row(row):
             result.append(dict(zip(headers, row)))
     return tuple(result)
+
+
+def _parse_h4_table_row(text: str, heading: str, symbol: str) -> dict[str, str]:
+    match = re.search(rf"(?m)^####\s+{re.escape(heading)}\s*$", text)
+    if not match:
+        return {}
+    next_heading = _H4_RE.search(text, match.end())
+    end = next_heading.start() if next_heading else len(text)
+    rows = [
+        [cell.strip() for cell in line.strip().strip("|").split("|")]
+        for line in text[match.end() : end].splitlines()
+        if line.strip().startswith("|")
+    ]
+    if len(rows) < 2:
+        return {}
+    headers = rows[0]
+    for row in rows[1:]:
+        if len(row) == len(headers) and not _is_separator_row(row) and row[0].upper() == symbol:
+            return dict(zip(headers, row))
+    return {}
+
+
+def _is_separator_row(row: list[str]) -> bool:
+    return all(cell and not cell.strip("-: ") for cell in row)
 
 
 def _extract_h2_section(text: str, heading: str, *, required: bool) -> str:
@@ -372,6 +417,26 @@ def _strict_float(value: str, code: str) -> float:
     if not math.isfinite(parsed):
         raise VergexPromptError(code, str(value))
     return parsed
+
+
+def _optional_table_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value.replace(",", ""))
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _percent_value(value: str | None) -> float | None:
+    if value is None:
+        return None
+    raw = value.strip()
+    parsed = _optional_table_float(raw.removesuffix("%"))
+    if parsed is None:
+        return None
+    return parsed / 100.0 if raw.endswith("%") else parsed
 
 
 def _strict_json_object(value: str) -> dict[str, Any]:
