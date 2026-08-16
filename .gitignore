@@ -221,3 +221,5 @@ logs/
 *.sqlite
 *.sqlite-*
 .worktrees/
+*.capture_spool/
+capture_spool/
