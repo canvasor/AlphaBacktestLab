@@ -32,7 +32,6 @@ class ProxyStore:
         log.debug("sqlite connection opened db=%s", db_path)
 
     def close(self) -> None:
-        self.conn.commit()
         self.conn.close()
         log.debug("sqlite connection closed")
 
@@ -164,8 +163,9 @@ class ProxyStore:
         upstream_model: Optional[str],
         latency_ms: Optional[int],
         error: Optional[str],
+        created_at: Optional[str] = None,
     ) -> CaptureRecord:
-        now = utc_now()
+        now = created_at or utc_now()
         agent_id = self._ensure_agent(parsed.platform_name, parsed.agent_name, now)
         decision_id = "proxy_" + parsed.prompt_hash[:24]
         request_id = str(raw_request.get("request_id") or raw_request.get("id") or decision_id)
@@ -458,19 +458,6 @@ class ProxyStore:
                 now,
             ),
         )
-        self.conn.execute(
-            "DELETE FROM prompts_fts WHERE agent_id = ? AND decision_id = ?",
-            (agent_id, decision_id),
-        )
-        self.conn.execute(
-            """
-            INSERT INTO prompts_fts(agent_id, decision_id, system_prompt, user_prompt)
-            VALUES (?, ?, ?, ?)
-            """,
-            (agent_id, decision_id, parsed.system_prompt or "", parsed.user_prompt or ""),
-        )
-
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

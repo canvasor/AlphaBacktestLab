@@ -24,6 +24,7 @@ class ProxyConfig:
     capture_delay_seconds_max: float = 0.0
     log_level: str = "INFO"
     log_format: str = "text"
+    capture_spool_dir: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "ProxyConfig":
@@ -46,6 +47,7 @@ class ProxyConfig:
             capture_delay_seconds_max=float(_first_env("ALPHA_PROXY_CAPTURE_DELAY_MAX_SECONDS", "VERGEX_PROXY_CAPTURE_DELAY_MAX_SECONDS", default="30")),
             log_level=_first_env("ALPHA_PROXY_LOG_LEVEL", "VERGEX_PROXY_LOG_LEVEL", default="INFO").strip().upper() or "INFO",
             log_format=_first_env("ALPHA_PROXY_LOG_FORMAT", "VERGEX_PROXY_LOG_FORMAT", default="text").strip().lower() or "text",
+            capture_spool_dir=_empty_to_none(os.getenv("ALPHA_PROXY_CAPTURE_SPOOL_DIR")),
         )
 
 

@@ -18,6 +18,7 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - 仅接受固定平台/Agent 路由，降低公网扫描面。
 - 从 URL 路由解析平台和 Agent，并作为可信身份落库。
 - 请求写入 SQLite，包括 chat、models、health、鉴权失败等审计信息；`403` 请求不落库。
+- 主库写入失败时把完整抓包原子暂存到本地文件，客户端仍收到原有 `200` 响应，暂存记录可随后回灌。
 - `capture` 模式返回确定性安全响应，不请求上游模型。
 - Vergex capture：支持 `tool_calls/function_call` 的 watch 响应，也支持无工具请求的中文文本兜底。
 - nofx capture：返回 `<reasoning>` 与 `<decision>` 包裹的 JSON，持仓返回 `hold`，空仓返回 `wait`。
@@ -164,6 +165,39 @@ export LLM_MODEL='deepseek-v4-flash'
 - `decisions`、`prompts`、`prompts_fts`：保留给回放兼容的决策和提示词数据。
 
 请求头会自动脱敏鉴权敏感字段后再写库。
+
+`prompts` 是提示词的权威数据表。为避免大型 FTS5 虚表的全表扫描阻塞抓包写入，代理请求路径不再同步更新 `prompts_fts`；现有全文搜索索引会保留，但重建前不包含部署后的新抓包。
+
+## 抓包失败暂存与回灌
+
+主数据库保存失败时，代理会把完整请求、响应和解析结果原子写入暂存目录，然后继续返回 `200`。默认目录是 `<数据库路径>.capture_spool`，例如：
+
+```text
+alpha_backtest_lab.sqlite.capture_spool/
+├── pending/
+└── replayed/
+```
+
+可以在启动前覆盖目录：
+
+```bash
+export ALPHA_PROXY_CAPTURE_SPOOL_DIR=/data/alpha-capture-spool
+```
+
+日志出现 `capture persisted to fallback spool` 表示 HTTP 响应已经正常返回，但主库抓包需要回灌。先确认数据库写入延迟已经恢复，或选择低流量时间，再检查和回灌：
+
+```bash
+find alpha_backtest_lab.sqlite.capture_spool/pending -maxdepth 1 -name '*.json' -type f | wc -l
+python scripts/replay_capture_spool.py \
+  --db alpha_backtest_lab.sqlite \
+  --spool-dir alpha_backtest_lab.sqlite.capture_spool
+```
+
+命令逐条处理 `pending/`，成功提交数据库后把原文件移动到 `replayed/`；失败文件保留不动，并使命令退出码为 `1`。可以用 `--limit N` 限制本次尝试的文件数。汇总输出区分 `attempted`、`replayed`、`failed`、`skipped` 和 `remaining`。
+
+回灌采用“至少一次”语义：如果进程恰好在数据库提交后、移动文件前退出，下一次可能写入可识别的重复记录，但不会主动丢弃未确认数据。本功能不会自动删除 `replayed/` 中的文件。
+
+暂存文件权限为 `0600`，目录权限为 `0700`，但文件内容仍包含完整提示词、请求和响应。不要把暂存目录复制进 Git、普通日志目录或不受控的备份位置。
 
 ## 测试
 
