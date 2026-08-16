@@ -109,8 +109,10 @@ Add `scripts/replay_capture_spool.py` with these behaviors:
 
 - Accept `--db`, `--spool-dir`, and optional `--limit` arguments using the same environment-derived defaults as the proxy.
 - Process pending `.json` files in stable filename order, one at a time.
+- Treat `--limit` as the maximum number of pending files attempted, regardless of whether each attempt succeeds.
 - Validate `schema_version` and required fields before writing.
 - Reconstruct `ParsedPrompt` directly from the stored parsed object and call `ProxyStore.save_capture` with the stored capture arguments.
+- Pass the spool record's `recorded_at` through an optional capture timestamp parameter so database `created_at` and replay-compatible timestamps preserve the original capture time rather than the replay time. Normal live saves continue to default to the current UTC time.
 - After a confirmed database commit, atomically move the file to `replayed/`; never delete it.
 - Leave malformed or failed records in `pending/`, report their path and error, continue with later files, and exit nonzero if any record fails.
 - Report counts for replayed, skipped by `--limit`, and failed records.
