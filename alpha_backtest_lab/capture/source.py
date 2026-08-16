@@ -30,6 +30,13 @@ class CapturedRequest:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class CapturedRequestVersion:
+    id: int
+    created_at: datetime
+    system_prompt_sha256: str
+
+
 class CapturedRequestSource:
     """Read one capture identity with bounded, keyset-paginated queries."""
 
@@ -131,6 +138,40 @@ class CapturedRequestSource:
                 by_id = {int(row["id"]): row for row in rows}
                 for request_id in selected:
                     yield _row_to_request(by_id[request_id])
+                    yielded += 1
+        finally:
+            conn.close()
+
+    def iter_request_versions(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CapturedRequestVersion]:
+        """Stream prompt version references without loading user prompts or request JSON."""
+        if limit is not None and limit < 1:
+            return
+        conn = self._connect()
+        yielded = 0
+        after: tuple[str, int] | None = None
+        try:
+            while limit is None or yielded < limit:
+                wanted = min(self.batch_size, limit - yielded) if limit is not None else self.batch_size
+                ids = self._fetch_id_batch(conn, start=start, end=end, limit=wanted, after=after)
+                if not ids:
+                    break
+                after = (ids[-1][1], ids[-1][0])
+                rows = self._fetch_version_rows(conn, [item[0] for item in ids])
+                by_id = {int(row["id"]): row for row in rows}
+                for request_id, _created_at in ids:
+                    row = by_id[request_id]
+                    prompt = str(row["system_prompt"] or "")
+                    yield CapturedRequestVersion(
+                        id=request_id,
+                        created_at=_parse_datetime(str(row["created_at"])),
+                        system_prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                    )
                     yielded += 1
         finally:
             conn.close()
@@ -256,6 +297,17 @@ class CapturedRequestSource:
         return list(
             conn.execute(
                 f"SELECT {','.join(columns)} FROM proxy_llm_requests WHERE id IN ({placeholders})",
+                ids,
+            )
+        )
+
+    @staticmethod
+    def _fetch_version_rows(conn: sqlite3.Connection, ids: list[int]) -> list[sqlite3.Row]:
+        placeholders = ",".join("?" for _ in ids)
+        return list(
+            conn.execute(
+                f"SELECT id,created_at,system_prompt FROM proxy_llm_requests "
+                f"WHERE id IN ({placeholders})",
                 ids,
             )
         )

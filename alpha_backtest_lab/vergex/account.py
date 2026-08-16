@@ -269,6 +269,7 @@ class PortfolioAccount:
         closed_pnl = [pnl_by_position[position_id] for position_id in self._closed_position_ids]
         wins = [pnl for pnl in closed_pnl if pnl > 0]
         losses = [-pnl for pnl in closed_pnl if pnl < 0]
+        net_pnl = sum(closed_pnl)
         peak = self.config.initial_equity
         max_drawdown = 0.0
         for _at, equity in self.equity_curve:
@@ -277,6 +278,10 @@ class PortfolioAccount:
                 max_drawdown = max(max_drawdown, (peak - equity) / peak)
         fees = sum(trade.entry_fee + trade.exit_fee for trade in self.trades)
         slippage = sum(trade.slippage_cost for trade in self.trades)
+        turnover = sum(
+            (trade.entry_price + trade.exit_price) * trade.quantity for trade in self.trades
+        )
+        rejections = sum(event.get("event") == "order_rejected" for event in self.events)
         return {
             "initial_equity": self.config.initial_equity,
             "final_equity": round(final_equity, 8),
@@ -287,9 +292,17 @@ class PortfolioAccount:
             "max_drawdown_pct": round(max_drawdown * 100, 8),
             "trade_count": len(self._closed_position_ids),
             "trade_leg_count": len(self.trades),
+            "net_pnl": round(net_pnl, 8),
             "profit_factor": round(sum(wins) / sum(losses), 8) if losses else None,
+            "win_rate_pct": round(len(wins) / len(closed_pnl) * 100, 8) if closed_pnl else None,
+            "expectancy": round(net_pnl / len(closed_pnl), 8) if closed_pnl else None,
+            "turnover_multiple": round(turnover / self.config.initial_equity, 8),
             "fees": round(fees, 8),
             "slippage_cost": round(slippage, 8),
+            "order_rejections": rejections,
+            "data_gap_exits": sum(
+                trade.exit_reason == "data_gap_exit" for trade in self.trades
+            ),
         }
 
     def to_dict(self, include_equity_curve: bool = False) -> dict[str, object]:

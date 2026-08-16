@@ -1,3 +1,3 @@
-from .source import CapturedRequest, CapturedRequestSource
+from .source import CapturedRequest, CapturedRequestSource, CapturedRequestVersion
 
-__all__ = ["CapturedRequest", "CapturedRequestSource"]
+__all__ = ["CapturedRequest", "CapturedRequestSource", "CapturedRequestVersion"]

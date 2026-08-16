@@ -24,7 +24,13 @@ ON proxy_llm_requests(platform_name, agent_name, created_at);
 """
 
 
-def insert_request(connection: sqlite3.Connection, request_id: int, created_at: str) -> None:
+def insert_request(
+    connection: sqlite3.Connection,
+    request_id: int,
+    created_at: str,
+    *,
+    system_prompt: str = "system",
+) -> None:
     connection.execute(
         """
         INSERT INTO proxy_llm_requests(
@@ -32,9 +38,17 @@ def insert_request(connection: sqlite3.Connection, request_id: int, created_at: 
             mode,endpoint,symbols_json,snapshot_json,system_prompt,user_prompt,prompt_hash,
             raw_request_json,raw_response_json,created_at
         ) VALUES(?,?,?,'Vergex','ai500',?,'model','capture','/endpoint','[]','{}',
-                 'system','prompt',?,'{}','{}',?)
+                 ?,'prompt',?,'{}','{}',?)
         """,
-        (request_id, str(request_id), "agent", str(request_id), str(request_id), created_at),
+        (
+            request_id,
+            str(request_id),
+            "agent",
+            str(request_id),
+            system_prompt,
+            str(request_id),
+            created_at,
+        ),
     )
 
 
@@ -57,6 +71,10 @@ class CapturedRequestSourceTest(unittest.TestCase):
             self.assertEqual([1, 3], [item.id for item in source.iter_daily_samples()])
             self.assertEqual(3, source.coverage()["request_count"])
             self.assertEqual(path.stat().st_size, source.database_identity()["size_bytes"])
+
+            versions = list(source.iter_request_versions())
+            self.assertEqual([1, 2, 3], [item.id for item in versions])
+            self.assertEqual(64, len(versions[0].system_prompt_sha256))
 
     def test_body_batch_hard_limit_is_enforced(self):
         with self.assertRaisesRegex(ValueError, "between 1 and 8"):

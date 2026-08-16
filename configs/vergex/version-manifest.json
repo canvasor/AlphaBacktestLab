@@ -1,0 +1,151 @@
+{
+  "agents": {
+    "Nexus": {
+      "coverage": {
+        "first_created_at": "2026-05-23T10:21:31+00:00",
+        "last_created_at": "2026-08-04T15:13:26+00:00",
+        "request_count": 14451
+      },
+      "llm_primary_system_prompt_sha256": "e1c31ef7c238b732bf6f8f320ddd20564a4243ed02bdfb6b1117f431b435b8b1",
+      "normalized_code_system_prompt_sha256": [
+        "1dbb39d5a69cc6cf1db6cae89bc4d429eef0ec1eb97450f5ad53cf9332a7de27",
+        "7739aa47bb3f2c5b7ba89e0e01fc1e73283ada6a6f30de8a726ed07eb649a31b",
+        "b8d356a9eadf6489e7ee31418fd293f03c92630b7ee34765202ea72d4d6c006d",
+        "e1c31ef7c238b732bf6f8f320ddd20564a4243ed02bdfb6b1117f431b435b8b1"
+      ],
+      "selection_rule": {
+        "market_contract": [
+          "5m",
+          "15m",
+          "1h"
+        ],
+        "minimum_requests": 30,
+        "parser_behavior": "fail_closed_during_replay",
+        "semantic_scope": "normalized_code_strategy_only"
+      },
+      "versions": {
+        "1dbb39d5a69cc6cf1db6cae89bc4d429eef0ec1eb97450f5ad53cf9332a7de27": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-06-14T06:30:15+00:00",
+          "first_request_id": 57877,
+          "last_created_at": "2026-07-01T17:18:19+00:00",
+          "last_request_id": 71359,
+          "request_count": 1802
+        },
+        "7739aa47bb3f2c5b7ba89e0e01fc1e73283ada6a6f30de8a726ed07eb649a31b": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-05-23T10:21:31+00:00",
+          "first_request_id": 4,
+          "last_created_at": "2026-06-14T06:02:31+00:00",
+          "last_request_id": 57868,
+          "request_count": 9850
+        },
+        "b8d356a9eadf6489e7ee31418fd293f03c92630b7ee34765202ea72d4d6c006d": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-05-27T08:03:11+00:00",
+          "first_request_id": 12700,
+          "last_created_at": "2026-05-27T15:33:16+00:00",
+          "last_request_id": 13242,
+          "request_count": 86
+        },
+        "e1c31ef7c238b732bf6f8f320ddd20564a4243ed02bdfb6b1117f431b435b8b1": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-07-01T19:50:00+00:00",
+          "first_request_id": 71414,
+          "last_created_at": "2026-08-04T15:13:26+00:00",
+          "last_request_id": 91060,
+          "request_count": 2713
+        }
+      }
+    },
+    "ai500": {
+      "coverage": {
+        "first_created_at": "2026-05-23T19:06:38+00:00",
+        "last_created_at": "2026-08-04T14:57:13+00:00",
+        "request_count": 4863
+      },
+      "llm_primary_system_prompt_sha256": "a52b7da1922c00c8b4366015a02a23d22433eb3f91ae79e3f61085f00b96808f",
+      "normalized_code_system_prompt_sha256": [
+        "06e5e8d3e9c4307ebfbcfd4c92925a947f2be523c39dbf01973aa88c8dcba256",
+        "1914e38b2816769ad5127be874f922ea9cdc34b645f47ea1e48bafdf6320d1ec",
+        "a52b7da1922c00c8b4366015a02a23d22433eb3f91ae79e3f61085f00b96808f",
+        "fdb3ac306888e42f997e9efba9fa234af0c67eca04e7340e5c690ceb8420678f"
+      ],
+      "selection_rule": {
+        "market_contract": [
+          "15m",
+          "1h",
+          "4h"
+        ],
+        "minimum_requests": 30,
+        "parser_behavior": "fail_closed_during_replay",
+        "semantic_scope": "normalized_code_strategy_only"
+      },
+      "versions": {
+        "06e5e8d3e9c4307ebfbcfd4c92925a947f2be523c39dbf01973aa88c8dcba256": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-06-14T06:46:12+00:00",
+          "first_request_id": 57882,
+          "last_created_at": "2026-07-01T16:54:32+00:00",
+          "last_request_id": 71350,
+          "request_count": 627
+        },
+        "1914e38b2816769ad5127be874f922ea9cdc34b645f47ea1e48bafdf6320d1ec": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-05-23T19:16:22+00:00",
+          "first_request_id": 963,
+          "last_created_at": "2026-06-14T04:48:05+00:00",
+          "last_request_id": 57841,
+          "request_count": 3267
+        },
+        "75357d685f238b6afd7738be9786fdafde641eb6ca9a3be7471939715a68a4de": {
+          "code_dataset_status": "insufficient_requests",
+          "first_created_at": "2026-05-23T19:06:38+00:00",
+          "first_request_id": 943,
+          "last_created_at": "2026-05-23T19:06:38+00:00",
+          "last_request_id": 943,
+          "request_count": 1
+        },
+        "a52b7da1922c00c8b4366015a02a23d22433eb3f91ae79e3f61085f00b96808f": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-07-01T18:43:52+00:00",
+          "first_request_id": 71390,
+          "last_created_at": "2026-08-04T14:57:13+00:00",
+          "last_request_id": 91056,
+          "request_count": 938
+        },
+        "fdb3ac306888e42f997e9efba9fa234af0c67eca04e7340e5c690ceb8420678f": {
+          "code_dataset_status": "selected_for_normalized_replay",
+          "first_created_at": "2026-05-27T08:02:23+00:00",
+          "first_request_id": 12696,
+          "last_created_at": "2026-05-27T15:32:34+00:00",
+          "last_request_id": 13238,
+          "request_count": 30
+        }
+      }
+    }
+  },
+  "database": {
+    "metadata_sha256": "01ea5b5e3388352c82ebafd6025830cbcf7eb4f8926d93ccede19f97ae1d6519",
+    "mtime_ns": 1785860075528214826,
+    "page_count": 5652151,
+    "page_size": 4096,
+    "path": "alpha_backtest_lab.sqlite",
+    "schema_version": 17,
+    "size_bytes": 23151210496
+  },
+  "generated_at": "2026-08-16T16:07:39.931890+00:00",
+  "git_commit": "7316160e26de209dadab63957ca2930e894a4590",
+  "manifest_sha256": "5db92da5ee4e23bdc7721f30bf554889bf9330d857660dbd3c1a02ce255f9200",
+  "read_policy": {
+    "body_batch_hard_limit": 8,
+    "loaded_columns": [
+      "id",
+      "created_at",
+      "system_prompt"
+    ],
+    "mode": "SQLite read-only/query_only",
+    "pagination": "indexed (created_at, id) keyset"
+  },
+  "schema_version": 1
+}

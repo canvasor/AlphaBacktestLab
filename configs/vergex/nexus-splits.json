@@ -1,0 +1,44 @@
+{
+  "agent": "Nexus",
+  "database_metadata_sha256": "01ea5b5e3388352c82ebafd6025830cbcf7eb4f8926d93ccede19f97ae1d6519",
+  "manifest_sha256": "d1d04f756b4b7e94bb56886db5d0f2e6def5ac087587abe950f11fa076e5f8eb",
+  "schema_version": 1,
+  "split": {
+    "development_end": "2026-07-26T19:13:26.000001+00:00",
+    "development_start": "2026-05-23T10:21:31+00:00",
+    "embargo_hours": 20,
+    "oos_end": "2026-08-04T15:13:26.000001+00:00",
+    "oos_start": "2026-07-27T15:13:26.000001+00:00",
+    "windows": [
+      {
+        "fold": 1,
+        "train_end": "2026-06-23T23:13:26.000001+00:00",
+        "train_start": "2026-06-02T23:13:26.000001+00:00",
+        "validation_end": "2026-07-02T19:13:26.000001+00:00",
+        "validation_start": "2026-06-24T19:13:26.000001+00:00"
+      },
+      {
+        "fold": 2,
+        "train_end": "2026-07-01T23:13:26.000001+00:00",
+        "train_start": "2026-06-10T23:13:26.000001+00:00",
+        "validation_end": "2026-07-10T19:13:26.000001+00:00",
+        "validation_start": "2026-07-02T19:13:26.000001+00:00"
+      },
+      {
+        "fold": 3,
+        "train_end": "2026-07-09T23:13:26.000001+00:00",
+        "train_start": "2026-06-18T23:13:26.000001+00:00",
+        "validation_end": "2026-07-18T19:13:26.000001+00:00",
+        "validation_start": "2026-07-10T19:13:26.000001+00:00"
+      },
+      {
+        "fold": 4,
+        "train_end": "2026-07-17T23:13:26.000001+00:00",
+        "train_start": "2026-06-26T23:13:26.000001+00:00",
+        "validation_end": "2026-07-26T19:13:26.000001+00:00",
+        "validation_start": "2026-07-18T19:13:26.000001+00:00"
+      }
+    ]
+  },
+  "version_manifest_sha256": "5db92da5ee4e23bdc7721f30bf554889bf9330d857660dbd3c1a02ce255f9200"
+}

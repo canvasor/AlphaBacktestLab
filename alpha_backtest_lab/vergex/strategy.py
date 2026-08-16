@@ -29,6 +29,11 @@ class Ai500StrategyConfig:
     risk_fraction: float = 0.005
     risk_sizing_buffer: float = 0.95
     max_notional_fraction: float = 0.5
+    minimum_confirmations: int = 2
+    use_rsi: bool = True
+    use_volume_wick: bool = True
+    use_bollinger: bool = True
+    use_positioning: bool = True
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,9 @@ class NexusStrategyConfig:
     risk_fraction: float = 0.005
     risk_sizing_buffer: float = 0.95
     max_notional_fraction: float = 0.5
+    require_bullish_candle: bool = True
+    require_price_above_ema: bool = True
+    require_ema_rising: bool = True
 
 
 class VergexCodePolicy:
@@ -153,51 +161,69 @@ class Ai500ReversalStrategy:
 
         top: list[str] = []
         bottom: list[str] = []
-        if rsi_values and max(rsi_values) >= self.config.rsi_overbought and bearish:
+        if (
+            self.config.use_rsi
+            and rsi_values
+            and max(rsi_values) >= self.config.rsi_overbought
+            and bearish
+        ):
             top.append("rsi_reversal")
-        if rsi_values and min(rsi_values) <= self.config.rsi_oversold and bullish:
+        if (
+            self.config.use_rsi
+            and rsi_values
+            and min(rsi_values) <= self.config.rsi_oversold
+            and bullish
+        ):
             bottom.append("rsi_reversal")
         body = max(abs(current.close - current.open), current.close * 1e-6)
         volume_ratio = current.volume / feature.volume_sma20 if feature.volume_sma20 else 0.0
         previous_midpoint = (previous.open + previous.close) / 2.0
         upper_wick = current.high - max(current.open, current.close)
         lower_wick = min(current.open, current.close) - current.low
-        if (
+        if self.config.use_volume_wick and (
             volume_ratio >= self.config.volume_ratio
             and upper_wick / body >= self.config.wick_body_ratio
             and current.close < previous_midpoint
         ):
             top.append("volume_upper_wick")
-        if (
+        if self.config.use_volume_wick and (
             volume_ratio >= self.config.volume_ratio
             and lower_wick / body >= self.config.wick_body_ratio
             and current.close > previous_midpoint
         ):
             bottom.append("volume_lower_wick")
-        band_signal = _bollinger_reentry(
-            decision_bars,
-            feature,
-            period=self.config.bollinger_period,
-            deviations=self.config.bollinger_stddev,
-        )
-        if band_signal == "short":
-            top.append("bollinger_ema_reentry")
-        elif band_signal == "long":
-            bottom.append("bollinger_ema_reentry")
-        oi_changes = snapshot.metadata.get("open_interest_changes_pct", {})
-        if isinstance(oi_changes, dict):
-            oi_rising = max((float(oi_changes.get(key, 0.0)) for key in ("1H", "4H")), default=0.0)
-            if oi_rising >= self.config.oi_change_threshold and current.close <= previous.close:
-                top.append("oi_price_divergence")
-        netflow = snapshot.metadata.get("institution_netflow", {})
-        if isinstance(netflow, dict):
-            short_flow = float(netflow.get("5M", netflow.get("15M", 0.0)))
-            long_flow = float(netflow.get("1H", netflow.get("4H", 0.0)))
-            if short_flow > 0 >= long_flow:
-                bottom.append("netflow_turn")
-        if len(top) >= 2 and len(top) >= len(bottom):
+        if self.config.use_bollinger:
+            band_signal = _bollinger_reentry(
+                decision_bars,
+                feature,
+                period=self.config.bollinger_period,
+                deviations=self.config.bollinger_stddev,
+            )
+            if band_signal == "short":
+                top.append("bollinger_ema_reentry")
+            elif band_signal == "long":
+                bottom.append("bollinger_ema_reentry")
+        if self.config.use_positioning:
+            oi_changes = snapshot.metadata.get("open_interest_changes_pct", {})
+            if isinstance(oi_changes, dict):
+                oi_rising = max(
+                    (float(oi_changes.get(key, 0.0)) for key in ("1H", "4H")),
+                    default=0.0,
+                )
+                if oi_rising >= self.config.oi_change_threshold and current.close <= previous.close:
+                    top.append("oi_price_divergence")
+            netflow = snapshot.metadata.get("institution_netflow", {})
+            if isinstance(netflow, dict):
+                short_flow = float(netflow.get("5M", netflow.get("15M", 0.0)))
+                long_flow = float(netflow.get("1H", netflow.get("4H", 0.0)))
+                if short_flow > 0 >= long_flow:
+                    bottom.append("netflow_turn")
+        if (
+            len(top) >= self.config.minimum_confirmations
+            and len(top) >= len(bottom)
+        ):
             return "short", top
-        if len(bottom) >= 2:
+        if len(bottom) >= self.config.minimum_confirmations:
             return "long", bottom
         return None
 
@@ -321,9 +347,15 @@ class NexusTrendStrategy:
             latest.ema20 is None
             or previous.ema20 is None
             or latest.atr14 is None
-            or latest.candle.close <= latest.candle.open
-            or latest.candle.close <= latest.ema20
-            or latest.ema20 <= previous.ema20
+            or (
+                self.config.require_bullish_candle
+                and latest.candle.close <= latest.candle.open
+            )
+            or (
+                self.config.require_price_above_ema
+                and latest.candle.close <= latest.ema20
+            )
+            or (self.config.require_ema_rising and latest.ema20 <= previous.ema20)
         ):
             return None
         price = snapshot.current_price

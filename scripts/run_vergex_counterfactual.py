@@ -20,6 +20,7 @@ from alpha_backtest_lab.vergex.counterfactual import run_vergex_counterfactual
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
 from alpha_backtest_lab.vergex.strategy import VergexCodePolicy
+from alpha_backtest_lab.vergex.version_manifest import verify_version_manifest
 
 T = TypeVar("T")
 
@@ -37,6 +38,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--progress-every", type=int, default=500)
     parser.add_argument("--max-bars-per-series", type=int, default=512)
     parser.add_argument("--system-prompt-sha256")
+    parser.add_argument(
+        "--version-manifest",
+        help="Immutable manifest whose explicit normalized-code allowlist enables multi-version replay.",
+    )
     parser.add_argument("--initial-equity", type=float, default=10_000.0)
     parser.add_argument("--fee-bps", type=float, default=5.5)
     parser.add_argument("--slippage-bps", type=float, default=2.0)
@@ -51,7 +56,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     profile = get_agent_profile(args.agent)
-    version = args.system_prompt_sha256 or str(profile.metadata["primary_system_prompt_sha256"])
+    if args.version_manifest and args.system_prompt_sha256:
+        raise SystemExit("--version-manifest and --system-prompt-sha256 are mutually exclusive")
+    source = VergexRequestSource(args.db, agent_name=args.agent, batch_size=args.batch_size)
+    version_manifest = None
+    if args.version_manifest:
+        version_manifest = _load_version_manifest(
+            Path(args.version_manifest), source=source, agent=args.agent
+        )
+        versions = tuple(
+            version_manifest["agents"][args.agent]["normalized_code_system_prompt_sha256"]
+        )
+    else:
+        versions = (
+            args.system_prompt_sha256 or str(profile.metadata["primary_system_prompt_sha256"]),
+        )
     account_config = PortfolioConfig(
         initial_equity=args.initial_equity,
         fee_bps=args.fee_bps,
@@ -63,20 +82,24 @@ def main() -> int:
         execution_delay_bars=args.execution_delay_bars,
         max_position_data_gap_minutes=60 if args.agent == "ai500" else 30,
     )
-    source = VergexRequestSource(args.db, agent_name=args.agent, batch_size=args.batch_size)
     policy = VergexCodePolicy(profile)
     requests = _with_progress(
         source.iter_requests(start=args.start, end=args.end, limit=args.max_requests),
         every=args.progress_every,
+    )
+    version_args = (
+        {"system_prompt_sha256": versions[0]}
+        if len(versions) == 1 and version_manifest is None
+        else {"allowed_system_prompt_sha256": versions}
     )
     result = run_vergex_counterfactual(
         requests,
         profile=profile,
         policies={"code": policy},
         account_config=account_config,
-        system_prompt_sha256=version,
         max_bars_per_series=args.max_bars_per_series,
         max_decisions=args.max_decisions,
+        **version_args,
     )
     payload = {
         "schema_version": 1,
@@ -88,12 +111,16 @@ def main() -> int:
             "end": args.end,
             "max_requests": args.max_requests,
             "batch_size": args.batch_size,
+            "version_manifest": args.version_manifest,
+            "version_manifest_sha256": (
+                version_manifest["manifest_sha256"] if version_manifest else None
+            ),
         },
         "profile": asdict(profile),
         "account_config": asdict(account_config),
         "strategy_config": policy.config(),
         "config_sha256": _config_hash(
-            profile.agent_name, version, account_config, policy.config()
+            profile.agent_name, versions, account_config, policy.config()
         ),
         "result": result.to_dict(args.include_equity_curve),
     }
@@ -103,7 +130,7 @@ def main() -> int:
             {
                 "output": args.output,
                 "agent": args.agent,
-                "version": version,
+                "versions": list(versions),
                 "data": result.data_stats,
                 "metrics": result.accounts["code"].metrics(),
             },
@@ -116,14 +143,14 @@ def main() -> int:
 
 def _config_hash(
     agent: str,
-    version: str,
+    versions: tuple[str, ...],
     account: PortfolioConfig,
     strategy_config: dict[str, object],
 ) -> str:
     canonical = json.dumps(
         {
             "agent": agent,
-            "version": version,
+            "versions": sorted(versions),
             "account": asdict(account),
             "strategy": strategy_config,
         },
@@ -131,6 +158,34 @@ def _config_hash(
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _load_version_manifest(
+    path: Path,
+    *,
+    source: VergexRequestSource,
+    agent: str,
+) -> dict[str, object]:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise SystemExit("unsupported version manifest")
+    try:
+        verify_version_manifest(manifest)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    database = manifest.get("database")
+    if not isinstance(database, dict) or database.get("metadata_sha256") != source.database_identity()[
+        "metadata_sha256"
+    ]:
+        raise SystemExit("version manifest database identity does not match --db")
+    agents = manifest.get("agents")
+    if not isinstance(agents, dict) or agent not in agents:
+        raise SystemExit(f"version manifest does not contain agent {agent}")
+    values = agents[agent]
+    versions = values.get("normalized_code_system_prompt_sha256") if isinstance(values, dict) else None
+    if not isinstance(versions, list) or not versions:
+        raise SystemExit(f"version manifest has no normalized code versions for {agent}")
+    return manifest
 
 
 def _with_progress(requests: Iterable[T], *, every: int) -> Iterator[T]:

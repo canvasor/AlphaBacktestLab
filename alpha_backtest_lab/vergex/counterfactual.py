@@ -34,7 +34,8 @@ class CounterfactualPolicy(Protocol):
 @dataclass(frozen=True)
 class VergexCounterfactualResult:
     agent_name: str
-    system_prompt_sha256: str
+    system_prompt_sha256: str | None
+    system_prompt_sha256_allowlist: tuple[str, ...]
     accounts: dict[str, PortfolioAccount]
     policy_stats: dict[str, dict[str, Any]]
     data_stats: dict[str, Any]
@@ -44,6 +45,7 @@ class VergexCounterfactualResult:
         return {
             "agent": self.agent_name,
             "system_prompt_sha256": self.system_prompt_sha256,
+            "system_prompt_sha256_allowlist": list(self.system_prompt_sha256_allowlist),
             "timeline_sha256": self.timeline_sha256,
             "data": self.data_stats,
             "policies": self.policy_stats,
@@ -58,44 +60,93 @@ def run_vergex_counterfactual(
     *,
     profile: AgentProfile,
     policies: dict[str, CounterfactualPolicy],
-    account_config: PortfolioConfig,
-    system_prompt_sha256: str,
+    account_config: PortfolioConfig | dict[str, PortfolioConfig],
+    system_prompt_sha256: str | None = None,
+    allowed_system_prompt_sha256: Iterable[str] | None = None,
     max_bars_per_series: int = 512,
     max_decisions: int | None = None,
 ) -> VergexCounterfactualResult:
     if not policies:
         raise ValueError("at least one policy is required")
+    if (system_prompt_sha256 is None) == (allowed_system_prompt_sha256 is None):
+        raise ValueError(
+            "provide exactly one of system_prompt_sha256 or allowed_system_prompt_sha256"
+        )
+    allowed_versions = (
+        frozenset({system_prompt_sha256})
+        if system_prompt_sha256 is not None
+        else frozenset(allowed_system_prompt_sha256 or ())
+    )
+    if not allowed_versions or any(not version for version in allowed_versions):
+        raise ValueError("system prompt allowlist must contain non-empty hashes")
+    if isinstance(account_config, dict):
+        if set(account_config) != set(policies):
+            raise ValueError("account_config keys must exactly match policy keys")
+        account_configs = account_config
+    else:
+        account_configs = {name: account_config for name in policies}
     market = RollingMarketState(
         max_bars_per_series=max_bars_per_series,
         decision_delay_minutes=profile.decision_delay_minutes,
         decision_timeframe=profile.decision_timeframe,
     )
-    accounts = {name: PortfolioAccount(account_config) for name in policies}
+    accounts = {name: PortfolioAccount(account_configs[name]) for name in policies}
     counters: Counter[str] = Counter()
     errors: list[dict[str, object]] = []
+    version_stats: dict[str, dict[str, Any]] = {}
     timeline = hashlib.sha256()
+    first_request_id: int | None = None
+    last_request_id: int | None = None
     first_market_time: datetime | None = None
     last_market_time: datetime | None = None
     for request in requests:
         counters["requests_seen"] += 1
+        request_version = hashlib.sha256(request.system_prompt.encode("utf-8")).hexdigest()
+        version_record = version_stats.setdefault(
+            request_version,
+            {
+                "requests_seen": 0,
+                "parse_errors": 0,
+                "requests_accepted": 0,
+                "first_request_id": request.id,
+                "last_request_id": request.id,
+                "first_created_at": request.created_at.isoformat(),
+                "last_created_at": request.created_at.isoformat(),
+                "first_market_at": None,
+                "last_market_at": None,
+            },
+        )
+        version_record["requests_seen"] += 1
+        version_record["last_request_id"] = request.id
+        version_record["last_created_at"] = request.created_at.isoformat()
         try:
             snapshot = parse_vergex_prompt(request)
         except VergexPromptError as exc:
             counters["parse_errors"] += 1
+            version_record["parse_errors"] += 1
             if len(errors) < 50:
                 errors.append({"request_id": request.id, "code": exc.code, "error": str(exc)})
             continue
-        if snapshot.system_prompt_sha256 != system_prompt_sha256:
+        if snapshot.system_prompt_sha256 not in allowed_versions:
             counters["version_skipped"] += 1
             continue
         counters["requests_parsed"] += 1
+        version_record["requests_accepted"] += 1
+        version_record["first_market_at"] = (
+            version_record["first_market_at"] or snapshot.market_time.isoformat()
+        )
+        version_record["last_market_at"] = snapshot.market_time.isoformat()
+        if first_request_id is None:
+            first_request_id = request.id
+        last_request_id = request.id
         if first_market_time is None:
             first_market_time = snapshot.market_time
         last_market_time = snapshot.market_time
         timeline.update(
-            f"{request.id}\0{snapshot.market_time.isoformat()}\0{snapshot.prompt_version}\n".encode(
-                "utf-8"
-            )
+            (
+                f"{request.id}\0{snapshot.market_time.isoformat()}\0"
+                f"{snapshot.system_prompt_sha256}\0{snapshot.prompt_version}\n"
+            ).encode("utf-8")
         )
         update = market.observe(snapshot, snapshot.market_time)
         counters["completed_bars_observed"] += len(update.completed_bars)
@@ -118,7 +169,7 @@ def run_vergex_counterfactual(
             actions = policy.decide(snapshot, account_snapshot, market)
             decision_id = _decision_id(
                 profile.agent_name,
-                system_prompt_sha256,
+                snapshot.system_prompt_sha256,
                 request.id,
                 name,
                 account_snapshot,
@@ -155,15 +206,19 @@ def run_vergex_counterfactual(
     data_stats = {
         **dict(counters),
         "errors": errors,
+        "first_request_id": first_request_id,
+        "last_request_id": last_request_id,
         "first_market_at": first_market_time.isoformat() if first_market_time else None,
         "last_market_at": last_market_time.isoformat() if last_market_time else None,
         "market_duplicate_candles": market.duplicate_candles,
         "market_conflicting_candles": market.conflicting_candles,
         "max_bars_per_series": max_bars_per_series,
+        "versions": dict(sorted(version_stats.items())),
     }
     return VergexCounterfactualResult(
         agent_name=profile.agent_name,
-        system_prompt_sha256=system_prompt_sha256,
+        system_prompt_sha256=(next(iter(allowed_versions)) if len(allowed_versions) == 1 else None),
+        system_prompt_sha256_allowlist=tuple(sorted(allowed_versions)),
         accounts=accounts,
         policy_stats={name: policy.stats() for name, policy in policies.items()},
         data_stats=data_stats,
