@@ -32,6 +32,7 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - NOFX compact 特征 prompt、无未来数据审计和 5,000-10,000 token 输入硬 gate。
 - NOFX 代码策略 4 折 walk-forward，以及费用、滑点和执行延迟联合压力测试。
 - NOFX LLM 10+30 分阶段 runner；schema/token gate 未通过时自动停止扩批。
+- NOFX OOS 15m prompt 行情与 Hyperliquid 的有界、流式价格一致性审计。
 
 暂未实现：
 
@@ -64,6 +65,15 @@ LLM 分阶段 gate：
 
 ```bash
 .venv/bin/python scripts/run_nofx_llm_staged.py --execute-llm
+```
+
+独立 15m 行情审计：
+
+```bash
+.venv/bin/python scripts/audit_nofx_external_15m.py \
+  --window out-of-sample \
+  --execute-network \
+  --output /tmp/nofx_external_15m_oos.json
 ```
 
 `--provider openai` 会自动读取项目根目录 `.env`，但真实调用还必须显式增加 `--execute-llm`。分阶段 runner 默认最多先发 10 次，gate 通过后才允许额外 30 次；每阶段缓存独立。

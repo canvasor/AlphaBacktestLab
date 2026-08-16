@@ -4,7 +4,7 @@
 
 ## 1. 结论与状态
 
-本轮已经完成 NOFX 数据审计、状态化模拟账户、compact LLM 输入、代码策略 walk-forward、执行成本/延迟压力测试和分阶段 LLM gate。系统可以运行，但代码和 LLM 两种模式都没有通过部署门槛，不能启动持续模拟盘。
+本轮已经完成 NOFX 数据审计、状态化模拟账户、compact LLM 输入、代码策略 walk-forward、执行成本/延迟压力测试、分阶段 LLM gate 和独立 15m 行情核对。系统可以运行，但代码和 LLM 两种模式都没有通过部署门槛，不能启动持续模拟盘。
 
 关键结论：
 
@@ -19,6 +19,7 @@
 - 旧兼容代理未透传 DeepSeek 非思考开关；现已改用 Ollama Cloud 原生 `/api/chat`，`think: false` 生效，模型为 `deepseek-v4-flash:cloud`。
 - 原生 provider 的 schema 阶段 10/10 有效，行为阶段累计 40/40 有效，平均实际输入约 3.76k token，14 次开仓动作，无截断和意外 thinking。
 - LLM 回放最终只形成 2 笔已平仓交易，两笔均止损：收益 -0.688%，PF 0，2 倍成本收益 -0.837%；LLM 策略部署 gate 失败。
+- OOS 的 HYPE/SUI/ZEC 共 4,734 根 prompt 15m K 线全部匹配 Hyperliquid 同时间戳数据；收盘偏差 P95 为 8.78/12.07/14.08 bps，独立价格 gate 通过。
 - 当前可交付的是可复现、自动停损的研究方案，不是可上线策略。
 
 ## 2. 数据源约束
@@ -107,7 +108,7 @@ max_notional_fraction = 0.5
 | 基准成本 + 15m 延迟 | -2.898% | 0.741 | 4.119% | 2/4 | 36 |
 | 2 倍成本 + 15m 延迟 | -4.647% | 0.623 | 4.422% | 0/4 | 36 |
 
-基准只通过交易数、收益方向和回撤检查，没有通过 PF 1.1 与至少 3/4 折为正；全部压力场景失败。策略保持研究模式。独立交易所 15m K 线核对尚未实现，因为当前项目没有指定交易所、symbol 映射和历史数据源；在重新定义信号前必须补上这一项。
+基准只通过交易数、收益方向和回撤检查，没有通过 PF 1.1 与至少 3/4 折为正；全部压力场景失败。策略保持研究模式。独立交易所 15m 价格核对结果见 5.1 节；价格数据质量通过不改变收益 gate 的失败结论。
 
 ## 5. LLM 回放规范
 
@@ -159,6 +160,24 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 
 上述 40-call 批次使用 `new-15m`，决策集中在少数日期，只适合验证协议和输出行为。当前 OOS 从 2026-07-01 至 2026-07-17 只有 17 个 UTC 日，在每日最多一笔的约束下理论上最多 17 笔；新的 daily capacity gate 对 40 次计划返回 `insufficient_utc_days`，且不会创建缓存或调用 LLM。
 
+### 5.1 独立 15m 行情核对
+
+独立来源使用 Hyperliquid mainnet 的公开 `candleSnapshot` 接口。接口一次只请求 OOS 的有界时间窗，不持久化外部全量 K 线；数据库侧继续用只读 keyset 批次流式解析。官方接口说明见 [Hyperliquid Info endpoint](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)。
+
+仅接受交易所元数据中的精确 symbol 映射：`HYPEUSDT -> HYPE`、`SUIUSDT -> SUI`、`ZECUSDT -> ZEC`。BSB 和 LAB 在该永续集合中没有精确映射，因此报告为 unsupported，不猜测替代币种。
+
+OOS 为 2026-07-01 00:00 至 2026-07-17 13:01 UTC。实际只发出 3 次公开行情请求，并流式处理 495 条 prompt：
+
+| 币种 | 匹配 K 线 | 内部覆盖率 | Close P95 偏差 | Close 最大偏差 |
+| --- | ---: | ---: | ---: | ---: |
+| HYPE | 1,578 | 100% | 8.776 bps | 36.313 bps |
+| SUI | 1,578 | 100% | 12.070 bps | 34.591 bps |
+| ZEC | 1,578 | 100% | 14.081 bps | 40.672 bps |
+
+预先固定的精确映射范围 gate 是：逐币种至少 100 根，内部与外部时间戳覆盖率都至少 98%，prompt 解析率至少 98%，close P95 不高于 50 bps，close 最大偏差不高于 200 bps。三个币种全部通过，实际 prompt 解析率为 100%，外部连续覆盖率均为 99.37%。外部时间窗每币种比 prompt 多 10 根连续 K 线，prompt 内部没有任何时间戳缺少外部参考。跨场所成交量口径差异较大，只报告 internal/external 比率，不参与 gate，也不覆盖 prompt 原值。
+
+该结论只排除了明显的 prompt 价格修订偏差和时间错位，不证明策略有收益，不允许绕过 walk-forward、成本压力或交易样本数门槛。
+
 ## 6. 运行命令
 
 快速数据审计：
@@ -179,6 +198,17 @@ compact prompt 的 100 样本零网络审计：
 .venv/bin/python scripts/audit_nofx_prompt_compression.py \
   --max-decision-prompts 100 \
   --output /tmp/nofx_prompt_compression.json
+```
+
+OOS 独立 15m 价格核对；默认最多 6 次 HTTP 尝试，当前精确映射只计划 3 次：
+
+```bash
+.venv/bin/python scripts/audit_nofx_external_15m.py \
+  --window out-of-sample \
+  --batch-size 4 \
+  --max-network-calls 6 \
+  --execute-network \
+  --output /tmp/nofx_external_15m_oos.json
 ```
 
 四折代码策略 walk-forward：
@@ -292,8 +322,8 @@ Ollama provider 会把尾部 `/v1` 规范化为 Cloud host，再请求原生 `/a
 
 ## 8. 后续开发顺序
 
-1. 冻结当前 Ollama schema/provider 基线，后续运行复用缓存并为每批设置独立 HTTP 硬预算。
-2. 接入独立交易所 15m K 线作为价格真值，量化 prompt K 线修订偏差。
+1. 已冻结 Ollama schema/provider 基线；后续运行复用缓存并为每批设置独立 HTTP 硬预算。
+2. 已接入 Hyperliquid 15m 独立价格审计；保持精确 symbol 映射和有界请求，不能用外部成交量覆盖 prompt。
 3. 根据 walk-forward 和两笔 LLM 止损的失败原因重新定义信号候选，不使用本轮验证窗调参。
 4. 先累计至少 40 个可用 UTC 日，再在新的独立 OOS 时间切片扩充 LLM 研究；保持每日交易上限，不为凑样本放松账户风控。
 5. 代码与 LLM 分别积累至少 30-50 笔独立验证交易且通过全部 gate 后，才开发持续模拟账户服务。
