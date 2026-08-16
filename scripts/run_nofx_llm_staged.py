@@ -165,25 +165,36 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
     )
     usage = policy.get("usage", {})
     prompt_tokens = int(usage.get("prompt_tokens", 0))
+    completion_tokens = int(usage.get("completion_tokens", 0))
     average_actual_prompt_tokens = prompt_tokens / evaluated if evaluated else None
     max_estimated = int(policy.get("max_estimated_prompt_tokens", 0))
     token_limit = int(report["run"]["max_estimated_prompt_tokens"])
     checks = {
         "completed_decisions": (
-            expected_decisions > 0 and decision_requests == expected_decisions
+            expected_decisions > 0
+            and decision_requests == expected_decisions
+            and evaluated == expected_decisions
         ),
         "validity_rate": validity_rate >= 0.98,
-        "estimated_prompt_tokens": max_estimated <= token_limit,
+        "no_recorded_errors": not policy.get("errors"),
+        "complete_finish_reasons": (
+            int(policy.get("finish_reason_stop", 0))
+            + int(policy.get("finish_reason_length", 0))
+            == expected_decisions
+        ),
+        "estimated_prompt_tokens": 0 < max_estimated <= token_limit,
         "actual_average_prompt_tokens": (
             average_actual_prompt_tokens is not None
+            and average_actual_prompt_tokens > 0
             and average_actual_prompt_tokens <= token_limit
         ),
+        "positive_completion_tokens": completion_tokens > 0,
         "no_length_truncation": int(policy.get("finish_reason_length", 0)) == 0,
     }
     if report["run"].get("provider") == "ollama-cloud":
         complete_responses = int(usage.get("complete_responses", 0))
         checks["complete_provider_telemetry"] = (
-            evaluated > 0 and complete_responses == evaluated
+            expected_decisions > 0 and complete_responses == expected_decisions
         )
     if report["run"].get("llm_thinking_mode") == "disabled":
         checks["no_unexpected_thinking"] = int(usage.get("thinking_responses", 0)) == 0
@@ -215,7 +226,27 @@ def _run_batch(
     cache: Path,
     report: Path,
 ) -> None:
-    command = [
+    command = _build_batch_command(
+        args,
+        decisions=decisions,
+        new_call_budget=new_call_budget,
+        cache=cache,
+        report=report,
+    )
+    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.DEVNULL, check=False)
+    if result.returncode:
+        raise SystemExit(f"LLM batch failed with exit code {result.returncode}; inspect {report}")
+
+
+def _build_batch_command(
+    args: argparse.Namespace,
+    *,
+    decisions: int,
+    new_call_budget: int,
+    cache: Path,
+    report: Path,
+) -> list[str]:
+    return [
         sys.executable,
         str(COUNTERFACTUAL_SCRIPT),
         "--mode",
@@ -226,9 +257,9 @@ def _run_batch(
         "--window",
         "out-of-sample",
         "--db",
+        args.db,
         "--decision-cadence",
         args.decision_cadence,
-        args.db,
         "--batch-size",
         "4",
         "--max-decisions",
@@ -250,9 +281,6 @@ def _run_batch(
         "--output",
         str(report),
     ]
-    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.DEVNULL, check=False)
-    if result.returncode:
-        raise SystemExit(f"LLM batch failed with exit code {result.returncode}; inspect {report}")
 
 
 def _load_report(path: Path) -> dict[str, object]:

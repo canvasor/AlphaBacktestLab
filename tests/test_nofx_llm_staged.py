@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 
 from alpha_backtest_lab.nofx.llm import ReplayCache
 from scripts.run_nofx_llm_staged import (
+    _build_batch_command,
     _seed_stage2_cache,
     evaluate_decision_capacity,
     evaluate_report,
@@ -13,6 +15,30 @@ from scripts.run_nofx_llm_staged import (
 
 
 class NofxLlmStagedTest(unittest.TestCase):
+    def test_batch_command_keeps_db_and_cadence_values_with_their_flags(self):
+        args = Namespace(
+            provider="ollama",
+            db="capture.sqlite",
+            decision_cadence="utc-daily",
+            max_output_tokens=4096,
+            max_estimated_prompt_tokens=10_000,
+            llm_thinking_mode="disabled",
+        )
+
+        command = _build_batch_command(
+            args,
+            decisions=10,
+            new_call_budget=10,
+            cache=Path("cache.sqlite"),
+            report=Path("report.json"),
+        )
+
+        self.assertEqual("capture.sqlite", command[command.index("--db") + 1])
+        self.assertEqual(
+            "utc-daily",
+            command[command.index("--decision-cadence") + 1],
+        )
+
     def test_schema_gate_and_behavior_gate(self):
         report = {
             "run": {"max_decisions": 10, "max_estimated_prompt_tokens": 10_000},
@@ -21,8 +47,10 @@ class NofxLlmStagedTest(unittest.TestCase):
                     "valid_responses": 10,
                     "decision_requests": 10,
                     "invalid_responses": 0,
+                    "finish_reason_stop": 10,
+                    "errors": [],
                     "max_estimated_prompt_tokens": 5_600,
-                    "usage": {"prompt_tokens": 38_000},
+                    "usage": {"prompt_tokens": 38_000, "completion_tokens": 1_000},
                     "actions": {"wait": 9, "open_long": 1},
                 }
             },
@@ -39,9 +67,11 @@ class NofxLlmStagedTest(unittest.TestCase):
                     "valid_responses": 10,
                     "decision_requests": 10,
                     "invalid_responses": 0,
+                    "finish_reason_stop": 9,
                     "finish_reason_length": 1,
+                    "errors": [],
                     "max_estimated_prompt_tokens": 5_600,
-                    "usage": {"prompt_tokens": 38_000},
+                    "usage": {"prompt_tokens": 38_000, "completion_tokens": 1_000},
                     "actions": {"wait": 10},
                 }
             },
@@ -62,8 +92,14 @@ class NofxLlmStagedTest(unittest.TestCase):
                     "valid_responses": 10,
                     "invalid_responses": 0,
                     "decision_requests": 10,
+                    "finish_reason_stop": 10,
+                    "errors": [],
                     "max_estimated_prompt_tokens": 5_600,
-                    "usage": {"prompt_tokens": 38_000, "thinking_responses": 1},
+                    "usage": {
+                        "prompt_tokens": 38_000,
+                        "completion_tokens": 1_000,
+                        "thinking_responses": 1,
+                    },
                     "actions": {"wait": 10},
                 }
             },
@@ -82,8 +118,10 @@ class NofxLlmStagedTest(unittest.TestCase):
                     "decision_requests": 1,
                     "valid_responses": 1,
                     "invalid_responses": 0,
+                    "finish_reason_stop": 1,
+                    "errors": [],
                     "max_estimated_prompt_tokens": 5_600,
-                    "usage": {"prompt_tokens": 3_800},
+                    "usage": {"prompt_tokens": 3_800, "completion_tokens": 100},
                     "actions": {"wait": 1},
                 }
             },
@@ -106,8 +144,14 @@ class NofxLlmStagedTest(unittest.TestCase):
                     "decision_requests": 10,
                     "valid_responses": 10,
                     "invalid_responses": 0,
+                    "finish_reason_stop": 10,
+                    "errors": [],
                     "max_estimated_prompt_tokens": 5_600,
-                    "usage": {"prompt_tokens": 38_000, "complete_responses": 9},
+                    "usage": {
+                        "prompt_tokens": 38_000,
+                        "completion_tokens": 1_000,
+                        "complete_responses": 9,
+                    },
                     "actions": {"wait": 10},
                 }
             },
@@ -117,6 +161,27 @@ class NofxLlmStagedTest(unittest.TestCase):
 
         self.assertFalse(gate["passed"])
         self.assertFalse(gate["checks"]["complete_provider_telemetry"])
+
+    def test_gate_rejects_missing_provider_evidence(self):
+        report = {
+            "run": {"max_decisions": 10, "max_estimated_prompt_tokens": 10_000},
+            "policies": {
+                "llm": {
+                    "decision_requests": 10,
+                    "valid_responses": 10,
+                    "invalid_responses": 0,
+                    "max_estimated_prompt_tokens": 5_600,
+                    "usage": {"prompt_tokens": 38_000},
+                    "actions": {"wait": 10},
+                }
+            },
+        }
+
+        gate = evaluate_report(report, require_open=False)
+
+        self.assertFalse(gate["passed"])
+        self.assertFalse(gate["checks"]["complete_finish_reasons"])
+        self.assertFalse(gate["checks"]["positive_completion_tokens"])
 
     def test_daily_capacity_gate_stops_before_undersized_batch(self):
         daily = evaluate_decision_capacity(

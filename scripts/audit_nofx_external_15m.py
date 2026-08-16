@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 
 from alpha_backtest_lab.nofx.external_market import (
     HYPERLIQUID_COIN_BY_SYMBOL,
+    NOFX_CANDIDATE_SYMBOLS,
     ExternalPriceAudit,
     HyperliquidCandleClient,
     PriceAuditThresholds,
@@ -24,7 +25,7 @@ from alpha_backtest_lab.nofx.source import NofxRequestSource
 from alpha_backtest_lab.nofx.timeline import RollingMarketState
 
 
-DEFAULT_SYMBOLS = "HYPEUSDT,SUIUSDT,ZECUSDT,BSBUSDT,LABUSDT"
+DEFAULT_SYMBOLS = ",".join(NOFX_CANDIDATE_SYMBOLS)
 
 
 def build_parser() -> argparse.ArgumentParser:

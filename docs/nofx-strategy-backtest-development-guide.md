@@ -20,6 +20,7 @@
 - 原生 provider 的 schema 阶段 10/10 有效，行为阶段累计 40/40 有效，平均实际输入约 3.76k token，14 次开仓动作，无截断和意外 thinking。
 - LLM 回放最终只形成 2 笔已平仓交易，两笔均止损：收益 -0.688%，PF 0，2 倍成本收益 -0.837%；LLM 策略部署 gate 失败。
 - OOS 的 HYPE/SUI/ZEC 共 4,734 根 prompt 15m K 线全部匹配 Hyperliquid 同时间戳数据；收盘偏差 P95 为 8.78/12.07/14.08 bps，独立价格 gate 通过。
+- 前 40 个同决策点的 code/LLM 对照中，code 为 +0.155%、PF 1.368，LLM 为 -0.688%、PF 0；两者都只有 2 笔，部署 winner 为空。
 - 当前可交付的是可复现、自动停损的研究方案，不是可上线策略。
 
 ## 2. 数据源约束
@@ -156,7 +157,7 @@ compact 模式不再传 30 根原始 K 线。它对每个候选保留当前价�
 | schema | 10/10 | 3,740.70 | 5,545 | 2 | 通过 |
 | behavior，累计 | 40/40 | 3,759.97 | 5,545 | 14 | 通过 |
 
-累计用量为 150,399 输入 token 和 5,406 输出 token。账户只完成 2 笔交易，最终权益 9,931.24，收益 -0.688%，最大回撤 0.688%，PF 0，2 倍成本收益 -0.837%。因此 provider、schema 和行为扩展 gate 已通过，但交易样本数、收益、PF 和成本压力部署 gate 均失败。可复现报告位于 `reports/nofx_llm_stages_ollama_v3/`。
+累计用量为 150,399 输入 token 和 5,406 输出 token。账户只完成 2 笔交易，最终权益 9,931.24，收益 -0.688%，最大回撤 0.688%，PF 0，2 倍成本收益 -0.837%。该批次在当时的 schema 和行为扩展 gate 下通过，但旧报告没有保存后来加固要求的完整响应计数，因此不能通过当前 provider evidence gate；交易样本数、收益、PF 和成本压力部署 gate 也失败。可复现报告位于 `reports/nofx_llm_stages_ollama_v3/`。
 
 上述 40-call 批次使用 `new-15m`，决策集中在少数日期，只适合验证协议和输出行为。当前 OOS 从 2026-07-01 至 2026-07-17 只有 17 个 UTC 日，在每日最多一笔的约束下理论上最多 17 笔；新的 daily capacity gate 对 40 次计划返回 `insufficient_utc_days`，且不会创建缓存或调用 LLM。
 
@@ -177,6 +178,17 @@ OOS 为 2026-07-01 00:00 至 2026-07-17 13:01 UTC。实际只发出 3 次公开�
 预先固定的精确映射范围 gate 是：逐币种至少 100 根，内部与外部时间戳覆盖率都至少 98%，prompt 解析率至少 98%，close P95 不高于 50 bps，close 最大偏差不高于 200 bps。三个币种全部通过，实际 prompt 解析率为 100%，外部连续覆盖率均为 99.37%。外部时间窗每币种比 prompt 多 10 根连续 K 线，prompt 内部没有任何时间戳缺少外部参考。跨场所成交量口径差异较大，只报告 internal/external 比率，不参与 gate，也不覆盖 prompt 原值。
 
 该结论只排除了明显的 prompt 价格修订偏差和时间错位，不证明策略有收益，不允许绕过 walk-forward、成本压力或交易样本数门槛。
+
+### 5.2 Code/LLM 同窗离线决策
+
+旧 V3 行为批次的安全 cache key 已被后续 `ollama-native-chat-v2` 加固版本主动失效，因此不迁移旧键，也不为比较重发模型请求。对照方法是在同一 OOS 起点、`new-15m` cadence 和 40 决策上限下单独重跑 code，再将 code 报告、已冻结的 LLM 报告和独立行情审计报告离线合并。合并器逐项要求 engine、split、账户/策略参数、44 条请求、40 个决策和最后 request id `71897` 完全相同，并比较完整有序决策 request ID 序列的 SHA-256；聚合计数相同但任一中间决策点不同也会 fail closed。
+
+| 模式 | 交易数 | 收益 | PF | 2 倍成本收益 | 最大回撤 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| code | 2 | +0.155% | 1.368 | +0.005% | 0.421% |
+| LLM | 2 | -0.688% | 0 | -0.837% | 0.688% |
+
+短窗描述性领先是 code，但它不是部署 winner，因为两者都远少于 30 笔。旧 V3 报告虽然有 40/40 有效响应，却没有保存加固后要求的 `complete_responses` 计数，离线合并器按 fail-closed 判定 provider evidence 未通过；不得从旧缓存补写或推断该字段。HYPE/SUI/ZEC 的价格一致性 gate 已通过，但 BSB/LAB 没有独立精确映射，所以完整候选 universe 的部署前置条件也未通过。最终 action 为 `remain_in_research_mode`。
 
 ## 6. 运行命令
 
@@ -230,6 +242,28 @@ OOS 独立 15m 价格核对；默认最多 6 次 HTTP 尝试，当前精确映�
   --window out-of-sample \
   --batch-size 4 \
   --output /tmp/nofx_counterfactual_code_oos.json
+```
+
+与已冻结的前 40 个 LLM 决策构造完全同窗的 code 报告：
+
+```bash
+.venv/bin/python scripts/run_nofx_counterfactual.py \
+  --mode code \
+  --window out-of-sample \
+  --decision-cadence new-15m \
+  --max-decisions 40 \
+  --batch-size 4 \
+  --output /tmp/nofx_code_first40.json
+```
+
+离线校验三个报告的时间线、数据质量、provider 证据和部署 gate；该命令不读取大数据库，也不调用 LLM：
+
+```bash
+.venv/bin/python scripts/compare_nofx_reports.py \
+  --code-report /tmp/nofx_code_first40.json \
+  --llm-report reports/nofx_llm_stages_ollama_v3/stage2_behavior.json \
+  --external-audit /tmp/nofx_external_15m_oos.json \
+  --output /tmp/nofx_code_llm_decision.json
 ```
 
 全窗口代码回测：
@@ -317,14 +351,17 @@ Ollama provider 会把尾部 `/v1` 规范化为 Cloud host，再请求原生 `/a
 - LLM 决策有效率不低于 98%。
 - 相邻时间切分或 walk-forward 结果方向一致。
 - LLM 路径记录模型、注入后的 prompt 缓存键、token 和校验错误。
+- Ollama 报告记录完整响应计数、合法结束原因和正数 token 遥测；缺失字段不能从旧缓存推断。
+- 部署所含全部候选币种都有精确独立行情映射，或策略显式排除未核验币种；只提交候选全集的子集审计不能通过。
 
-当前结论：研究与回测基础设施及 Ollama provider gate 已通过；代码策略和 LLM 策略的部署 gate 均未通过，持续模拟盘未开发也不得启动。
+当前结论：研究与回测基础设施及当前 Ollama provider 实现已通过测试；旧 V3 报告的加固遥测证据不完整，代码策略和 LLM 策略的部署 gate 也均未通过，持续模拟盘未开发且不得启动。
 
 ## 8. 后续开发顺序
 
 1. 已冻结 Ollama schema/provider 基线；后续运行复用缓存并为每批设置独立 HTTP 硬预算。
 2. 已接入 Hyperliquid 15m 独立价格审计；保持精确 symbol 映射和有界请求，不能用外部成交量覆盖 prompt。
-3. 根据 walk-forward 和两笔 LLM 止损的失败原因重新定义信号候选，不使用本轮验证窗调参。
-4. 先累计至少 40 个可用 UTC 日，再在新的独立 OOS 时间切片扩充 LLM 研究；保持每日交易上限，不为凑样本放松账户风控。
-5. 代码与 LLM 分别积累至少 30-50 笔独立验证交易且通过全部 gate 后，才开发持续模拟账户服务。
-6. 通过持续模拟盘后再设计 live signal，不复用 capture 代理请求线程执行回测或交易。
+3. 为 BSB/LAB 接入精确独立来源，或在下一版策略中预先排除它们；不能使用猜测映射。
+4. 根据 walk-forward 和两笔 LLM 止损的失败原因重新定义信号候选，不使用本轮验证窗调参。
+5. 先累计至少 40 个可用 UTC 日，再在新的独立 OOS 时间切片扩充 LLM 研究；保持每日交易上限，不为凑样本放松账户风控。
+6. 代码与 LLM 分别积累至少 30-50 笔独立验证交易且通过全部 gate 后，才开发持续模拟账户服务。
+7. 通过持续模拟盘后再设计 live signal，不复用 capture 代理请求线程执行回测或交易。

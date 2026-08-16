@@ -422,6 +422,7 @@ def run_counterfactual(
     stopped_reason = None
     stopped_at_request_id = None
     last_at = None
+    decision_request_ids_hash = hashlib.sha256()
 
     last_decision_day = None
     for request in requests_iter:
@@ -468,6 +469,7 @@ def run_counterfactual(
         if decision_day is not None:
             last_decision_day = decision_day
         counters["last_decision_request_id"] = request.id
+        decision_request_ids_hash.update(f"{request.id}\n".encode("ascii"))
         outcomes: dict[str, PolicyOutcome] = {}
         try:
             for name, policy in policies.items():
@@ -499,6 +501,8 @@ def run_counterfactual(
             "max_bars_per_series": max_bars_per_series,
             "max_decision_requests": max_decision_requests,
             "decision_cadence": decision_cadence,
+            "decision_request_ids_hash_algorithm": "sha256-request-id-lines-v1",
+            "decision_request_ids_sha256": decision_request_ids_hash.hexdigest(),
         },
         stopped_reason=stopped_reason,
         stopped_at_request_id=stopped_at_request_id,

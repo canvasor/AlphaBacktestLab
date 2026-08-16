@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -123,6 +124,10 @@ class NofxCounterfactualTest(unittest.TestCase):
         self.assertEqual(1, len(provider.prompts))
         self.assertEqual(1, result.data_stats["decision_requests"])
         self.assertEqual(1, result.data_stats["decision_limit_reached"])
+        self.assertEqual(
+            hashlib.sha256(b"1\n").hexdigest(),
+            result.data_stats["decision_request_ids_sha256"],
+        )
         self.assertIsNone(result.stopped_reason)
 
     def test_utc_daily_cadence_calls_once_per_day(self):

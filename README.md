@@ -76,6 +76,16 @@ LLM 分阶段 gate：
   --output /tmp/nofx_external_15m_oos.json
 ```
 
+零新增 LLM 调用的同窗报告比较：
+
+```bash
+.venv/bin/python scripts/compare_nofx_reports.py \
+  --code-report /tmp/nofx_code_first40.json \
+  --llm-report reports/nofx_llm_stages_ollama_v3/stage2_behavior.json \
+  --external-audit /tmp/nofx_external_15m_oos.json \
+  --output /tmp/nofx_code_llm_decision.json
+```
+
 `--provider openai` 会自动读取项目根目录 `.env`，但真实调用还必须显式增加 `--execute-llm`。分阶段 runner 默认最多先发 10 次，gate 通过后才允许额外 30 次；每阶段缓存独立。
 
 ## 接口约定
