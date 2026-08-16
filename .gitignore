@@ -220,3 +220,4 @@ __marimo__/
 logs/
 *.sqlite
 *.sqlite-*
+.worktrees/
