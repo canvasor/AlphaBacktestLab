@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections import Counter
+from dataclasses import dataclass, replace
+from typing import Any
+
+import requests
+
+from alpha_backtest_lab.capture import CapturedRequest
+from alpha_backtest_lab.market import RollingMarketState
+from alpha_backtest_lab.nofx.indicators import build_features
+from alpha_backtest_lab.nofx.llm import (
+    LlmDecisionError,
+    LlmProviderCallBudgetExceeded,
+    OllamaCloudProvider,
+)
+
+from .account import PortfolioSnapshot
+from .actions import (
+    VergexAction,
+    VergexActionError,
+    parse_action_response,
+    validate_action_context,
+)
+from .compact_prompt import (
+    COMPACT_PROMPT_VERSION,
+    CompactPromptConfig,
+    VergexCompactPromptBuilder,
+)
+from .models import AgentProfile, VergexSnapshot
+
+
+VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v2"
+
+
+@dataclass(frozen=True)
+class VergexLlmConfig:
+    atr_stop_multiple: float = 1.0
+    reward_risk: float = 2.0
+    risk_fraction: float = 0.005
+    risk_sizing_buffer: float = 0.95
+    max_notional_fraction: float = 0.5
+    max_actions_per_decision: int = 3
+
+
+class VergexLlmPolicy:
+    name = "llm"
+
+    def __init__(
+        self,
+        profile: AgentProfile,
+        provider: OllamaCloudProvider,
+        *,
+        config: VergexLlmConfig | None = None,
+        max_provider_calls: int = 200,
+        max_estimated_prompt_tokens: int = 10_000,
+        compact_prompt_config: CompactPromptConfig | None = None,
+    ) -> None:
+        if max_provider_calls < 0:
+            raise ValueError("max_provider_calls cannot be negative")
+        if max_estimated_prompt_tokens < 1:
+            raise ValueError("max_estimated_prompt_tokens must be positive")
+        self.profile = profile
+        self.provider = provider
+        self.config_value = config or VergexLlmConfig()
+        self.max_provider_calls = max_provider_calls
+        self.max_estimated_prompt_tokens = max_estimated_prompt_tokens
+        self.prompt_builder = VergexCompactPromptBuilder(compact_prompt_config)
+        configured_limit = provider.max_network_calls
+        provider.max_network_calls = (
+            max_provider_calls
+            if configured_limit is None
+            else min(configured_limit, max_provider_calls)
+        )
+        self._counters: Counter[str] = Counter()
+        self._usage: Counter[str] = Counter()
+        self._actions: Counter[str] = Counter()
+        self._errors: list[dict[str, object]] = []
+        self._samples: list[dict[str, object]] = []
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        self._counters["decision_requests"] += 1
+        try:
+            system_prompt = compact_system_prompt(self.profile)
+            user_prompt = self.prompt_builder.render(snapshot, account, market, self.profile)
+            tools = action_tools(self.profile)
+            estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
+            self._counters["estimated_prompt_tokens_total"] += estimated
+            self._counters["prompt_chars_total"] += len(system_prompt) + len(user_prompt)
+            self._counters["max_estimated_prompt_tokens"] = max(
+                self._counters["max_estimated_prompt_tokens"], estimated
+            )
+            if estimated > self.max_estimated_prompt_tokens:
+                raise LlmDecisionError(
+                    "estimated prompt token budget exceeded: "
+                    f"{estimated} > {self.max_estimated_prompt_tokens}"
+                )
+            raw_request = json.dumps(
+                {"tools": tools}, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+            )
+            prompt_hash = hashlib.sha256(
+                (
+                    f"{VERGEX_LLM_PROTOCOL_VERSION}\0{system_prompt}\0"
+                    f"{user_prompt}\0{raw_request}"
+                ).encode("utf-8")
+            ).hexdigest()
+            request = CapturedRequest(
+                id=snapshot.request_id,
+                created_at=snapshot.captured_at,
+                request_id=f"vergex-llm-{snapshot.request_id}",
+                decision_id=f"vergex-llm-{snapshot.request_id}",
+                platform_name="Vergex",
+                agent_name=self.profile.agent_name,
+                requested_model=self.provider.model,
+                endpoint="/api/chat",
+                mode="counterfactual",
+                market_timestamp=snapshot.market_time.isoformat(),
+                prompt_hash=prompt_hash,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                raw_request_json=raw_request,
+            )
+            cached = self.provider.is_cached(request)
+            if self.provider.network_calls >= self.max_provider_calls and not cached:
+                raise LlmProviderCallBudgetExceeded(
+                    f"provider call budget exhausted after {self.max_provider_calls} HTTP attempts"
+                )
+            result = self.provider.complete(request)
+            self._counters["cache_hits" if result.cached else "provider_results"] += 1
+            finish_reason = result.usage.get("finish_reason")
+            if finish_reason:
+                self._counters[f"finish_reason_{finish_reason}"] += 1
+            for key, value in result.usage.items():
+                if isinstance(value, (int, float)):
+                    self._usage[key] += value
+            actions = parse_action_response(result.content, managed_risk=True)
+            action_limit = max(
+                self.config_value.max_actions_per_decision,
+                len(snapshot.symbols) + len(account.positions) + len(account.pending_orders),
+            )
+            if len(actions) > action_limit:
+                raise VergexActionError("too_many_actions", str(len(actions)))
+            if sum(action.name.startswith("open_") for action in actions) > 1:
+                raise VergexActionError("too_many_opens", "at most one open action is allowed")
+            managed: list[VergexAction] = []
+            for action in actions:
+                validate_action_context(
+                    action,
+                    candidate_symbols=set(snapshot.symbols) - set(snapshot.excluded_symbols),
+                    positions={
+                        position.position_id: (position.symbol, position.side)
+                        for position in account.positions
+                    },
+                    pending_order_ids={order.order_id for order in account.pending_orders},
+                    max_position_leverage=self.profile.max_position_leverage,
+                    long_only=self.profile.long_only,
+                )
+                managed.append(
+                    _managed_open(action, snapshot, account, market, self.profile, self.config_value)
+                    if action.name.startswith("open_")
+                    else action
+                )
+            self._counters["valid_responses"] += 1
+            for action in managed:
+                self._actions[action.name] += 1
+            if len(self._samples) < 100:
+                self._samples.append(
+                    {
+                        "request_id": snapshot.request_id,
+                        "market_time": snapshot.market_time.isoformat(),
+                        "actions": [action.name for action in managed],
+                    }
+                )
+            return tuple(managed)
+        except LlmProviderCallBudgetExceeded as exc:
+            self._counters["provider_budget_exhausted"] += 1
+            self._record_error(snapshot, exc)
+            return ()
+        except (LlmDecisionError, VergexActionError, requests.RequestException) as exc:
+            self._counters["invalid_responses"] += 1
+            self._record_error(snapshot, exc)
+            return ()
+
+    def stats(self) -> dict[str, Any]:
+        decisions = self._counters["decision_requests"]
+        result: dict[str, Any] = {
+            **dict(self._counters),
+            "provider": self.provider.name,
+            "provider_calls": self.provider.network_calls,
+            "logical_provider_requests": self.provider.logical_calls,
+            "max_provider_calls": self.max_provider_calls,
+            "max_estimated_prompt_tokens_limit": self.max_estimated_prompt_tokens,
+            "actions": dict(sorted(self._actions.items())),
+            "usage": dict(self._usage),
+            "errors": self._errors,
+            "decision_samples": self._samples,
+            "compact_prompt": self.prompt_builder.stats(),
+            "risk_management": "deterministic_account_atr",
+        }
+        if decisions:
+            result["average_estimated_prompt_tokens"] = round(
+                self._counters["estimated_prompt_tokens_total"] / decisions, 2
+            )
+            result["average_prompt_chars"] = round(
+                self._counters["prompt_chars_total"] / decisions, 2
+            )
+        return result
+
+    def config(self) -> dict[str, Any]:
+        return {
+            "prompt_version": COMPACT_PROMPT_VERSION,
+            "tool_protocol_version": VERGEX_LLM_PROTOCOL_VERSION,
+            "atr_stop_multiple": self.config_value.atr_stop_multiple,
+            "reward_risk": self.config_value.reward_risk,
+            "risk_fraction": self.config_value.risk_fraction,
+            "risk_sizing_buffer": self.config_value.risk_sizing_buffer,
+            "max_notional_fraction": self.config_value.max_notional_fraction,
+        }
+
+    def _record_error(self, snapshot: VergexSnapshot, exc: Exception) -> None:
+        if len(self._errors) < 20:
+            self._errors.append(
+                {
+                    "request_id": snapshot.request_id,
+                    "market_time": snapshot.market_time.isoformat(),
+                    "error": str(exc),
+                }
+            )
+
+
+def compact_system_prompt(profile: AgentProfile) -> str:
+    strategy = (
+        "Trade exhaustion reversals only when at least two independent signals agree across "
+        "15m, 1h and 4h: RSI extreme/reversal, high-volume rejection wick, Bollinger re-entry, "
+        "or positioning/netflow divergence. Long and short are allowed."
+        if profile.agent_name == "ai500"
+        else "Trade long-only trend continuation. Require a bullish completed candle, price above "
+        "a rising EMA20, and no material 15m/1h trend conflict. Never open short."
+    )
+    return (
+        "You are a Vergex counterfactual trading policy evaluated on frozen unseen data. "
+        "The user JSON is authoritative for time, simulated account, positions, orders and market. "
+        "Use only eligible symbols and completed-candle indicators. "
+        f"{strategy} "
+        "When evidence is weak call watch. When a displayed position remains valid call hold; "
+        "otherwise call close_position with its exact id. For an entry call exactly one open tool. "
+        "Position size, stop and target are set by deterministic risk controls after your decision. "
+        "Return tool calls only and never invent symbols, position ids or order ids."
+    )
+
+
+def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:
+    symbol = {"symbol": {"type": "string", "description": "Exact displayed symbol"}}
+    side = {"side": {"type": "string", "enum": ["LONG", "SHORT"]}}
+    tools = [
+        _tool("watch", "Do not trade this decision.", symbol, ["symbol"]),
+        _tool(
+            "hold",
+            "Keep an existing position unchanged.",
+            {**symbol, **side},
+            ["symbol", "side"],
+        ),
+        _tool(
+            "open_long",
+            "Open one managed-risk long position.",
+            {
+                **symbol,
+                "leverage": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": int(profile.max_position_leverage),
+                },
+            },
+            ["symbol", "leverage"],
+        ),
+    ]
+    if not profile.long_only:
+        tools.append(
+            _tool(
+                "open_short",
+                "Open one managed-risk short position.",
+                {
+                    **symbol,
+                    "leverage": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": int(profile.max_position_leverage),
+                    },
+                },
+                ["symbol", "leverage"],
+            )
+        )
+    tools.append(
+        _tool(
+            "close_position",
+            "Close an existing position completely.",
+            {
+                **symbol,
+                **side,
+                "position_id": {"type": "string"},
+            },
+            ["symbol", "side", "position_id"],
+        )
+    )
+    return tools
+
+
+def _tool(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str],
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+def _managed_open(
+    action: VergexAction,
+    snapshot: VergexSnapshot,
+    account: PortfolioSnapshot,
+    market: RollingMarketState,
+    profile: AgentProfile,
+    config: VergexLlmConfig,
+) -> VergexAction:
+    source = snapshot.symbols.get(str(action.symbol))
+    price = source.current_price if source else None
+    features = build_features(
+        market.to_dataset().series(str(action.symbol), profile.decision_timeframe)
+    )
+    atr = features[-1].atr14 if features else None
+    if price is None or price <= 0 or atr is None or not math.isfinite(atr) or atr <= 0:
+        raise VergexActionError("managed_risk_unavailable", str(action.symbol))
+    distance = atr * config.atr_stop_multiple
+    if action.name == "open_long":
+        stop = price - distance
+        target = price + distance * config.reward_risk
+    else:
+        stop = price + distance
+        target = price - distance * config.reward_risk
+    quantity = min(
+        account.equity * config.risk_fraction * config.risk_sizing_buffer / distance,
+        account.equity * config.max_notional_fraction / price,
+    )
+    if quantity <= 0 or not math.isfinite(quantity):
+        raise VergexActionError("managed_risk_unavailable", "quantity")
+    return replace(
+        action,
+        quantity=quantity,
+        quantity_type="COINS",
+        leverage=min(float(action.leverage or 1.0), profile.max_position_leverage),
+        price=None,
+        stop_loss=stop,
+        take_profit=target,
+        take_profit_fraction=1.0,
+    )

@@ -65,9 +65,18 @@ _ALLOWED = {
     "update_take_profit": {"symbol", "side", "take_profit", "position_id"} | _COMMON,
     "cancel_order": {"order_id", "symbol"} | _COMMON,
 }
+_MANAGED_ALLOWED = {
+    "hold": {"symbol", "side"},
+    "watch": {"symbol"},
+    "open_long": {"symbol", "leverage"},
+    "open_short": {"symbol", "leverage"},
+    "close_position": {"symbol", "side", "position_id"},
+}
 
 
-def parse_action_response(payload: str | Mapping[str, Any]) -> tuple[VergexAction, ...]:
+def parse_action_response(
+    payload: str | Mapping[str, Any], *, managed_risk: bool = False
+) -> tuple[VergexAction, ...]:
     root = _strict_object(payload) if isinstance(payload, str) else dict(payload)
     choices = root.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -86,7 +95,10 @@ def parse_action_response(payload: str | Mapping[str, Any]) -> tuple[VergexActio
         raw_calls.append(("legacy_0", message["function_call"]))
     else:
         raise VergexActionError("missing_tool_calls", "response did not select a tool")
-    return tuple(_parse_call(call_id, function) for call_id, function in raw_calls)
+    return tuple(
+        _parse_call(call_id, function, managed_risk=managed_risk)
+        for call_id, function in raw_calls
+    )
 
 
 def validate_action_context(
@@ -128,10 +140,14 @@ def validate_action_context(
         raise VergexActionError("unknown_order", str(action.order_id))
 
 
-def _parse_call(call_id: str, function: Mapping[str, Any]) -> VergexAction:
+def _parse_call(
+    call_id: str, function: Mapping[str, Any], *, managed_risk: bool
+) -> VergexAction:
     name = function.get("name")
     if not isinstance(name, str) or name not in _REQUIRED:
         raise VergexActionError("unknown_action", str(name))
+    if managed_risk and name not in _MANAGED_ALLOWED:
+        raise VergexActionError("action_not_managed", name)
     raw_arguments = function.get("arguments", {})
     if isinstance(raw_arguments, str):
         arguments = _strict_object(raw_arguments)
@@ -139,10 +155,16 @@ def _parse_call(call_id: str, function: Mapping[str, Any]) -> VergexAction:
         arguments = raw_arguments
     else:
         raise VergexActionError("invalid_arguments", name)
-    missing = _REQUIRED[name] - set(arguments)
+    required = (
+        {"symbol", "leverage"}
+        if managed_risk and name in {"open_long", "open_short"}
+        else _REQUIRED[name]
+    )
+    missing = required - set(arguments)
     if missing:
         raise VergexActionError("missing_argument", f"{name}: {','.join(sorted(missing))}")
-    unknown = set(arguments) - _ALLOWED[name]
+    allowed = _MANAGED_ALLOWED[name] if managed_risk else _ALLOWED[name]
+    unknown = set(arguments) - allowed
     if unknown:
         raise VergexActionError("unknown_argument", f"{name}: {','.join(sorted(unknown))}")
 
@@ -179,7 +201,9 @@ def _parse_call(call_id: str, function: Mapping[str, Any]) -> VergexAction:
     if isinstance(priority, bool) or not isinstance(priority, int) or priority < 0:
         raise VergexActionError("invalid_priority", str(priority))
     reasoning = arguments.get("reasoning", "")
-    if not isinstance(reasoning, str) or len(reasoning) > 100:
+    if not isinstance(reasoning, str):
+        raise VergexActionError("invalid_reasoning", "reasoning must be <= 100 characters")
+    if len(reasoning) > 100:
         raise VergexActionError("invalid_reasoning", "reasoning must be <= 100 characters")
     position_id = _optional_id(arguments, "position_id")
     order_id = _optional_id(arguments, "order_id")

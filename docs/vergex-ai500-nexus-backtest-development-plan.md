@@ -1,10 +1,10 @@
 # Vergex AI500 / Nexus 回测开发指导书
 
-> 状态：待审批草案
+> 状态：已批准并实施；当前结论为研究模式，禁止持续模拟盘
 >
-> 编制日期：2026-08-16
+> 编制日期：2026-08-16；实施记录更新：2026-08-17
 >
-> 实施约束：本文获批前，只允许只读审计和方案修订，不实施业务代码、不运行付费 LLM 全量回测。
+> 实施约束：代码和小批 LLM 已完成；任何新增付费预算、独立行情下载或部署动作仍需单独 gate。
 
 ## 1. 目标与结论
 
@@ -17,6 +17,17 @@
 3. `ai500` 和 `Nexus` 也不能混为一个策略。二者应共享执行框架，但分别冻结 prompt 版本、特征、决策周期、策略规则和风险上限。
 4. 历史 capture 中的 `watch` 或普通文本响应只是代理捕获模式的安全响应，不是历史策略标签，不能据此计算策略收益。策略收益必须来自代码策略重放或真实 LLM 反事实调用。
 5. 首版优先完成代码策略和 walk-forward；LLM 只在数据、时间线和账户会计通过门槛后，按 10 次和 30-50 次两阶段小批量验证，禁止直接全量调用。
+
+### 1.1 当前实施结果
+
+- 数据范围已冻结到 2026-05-23 至 2026-08-04；数据库全程使用只读 URI、keyset 和正文 batch 4。
+- AI500 walk-forward 验证收益 `-3.00%`、PF `0.438`；冻结 OOS 仅 1 笔，收益 `+0.018%`，统计无效。
+- Nexus walk-forward 验证收益 `-4.19%`、PF `0.878`；冻结 OOS 101 笔，收益 `-1.62%`、PF `0.855`，双倍成本 `-3.96%`。
+- 两个代码策略都未通过部署 gate；独立行情尚未提供，外部行情 gate 也按设计失败。
+- Ollama preflight 明确锁定 `deepseek-v4-flash:cloud`，未使用 Claude；thinking 关闭。
+- AI500 LLM stage1 最终缓存重放为 10/10 有效；stage2 为 38/40 有效、4 个开仓动作，因 2 次长度截断停在研究模式。
+- Nexus LLM stage1 为 10/10 有效；stage2 在 30 次 HTTP 尝试预算内得到 38/40 响应，其中 36 有效，包含一次多开仓违规、一次网络超时和两次预算硬停止。
+- 小批结果均不具备 30-50 笔已平仓交易，不能据此择优或启动持续模拟盘。探索报告位于本地 `reports/`，不纳入 Git。
 
 ## 2. 范围与非目标
 
@@ -320,9 +331,9 @@ Vergex 的动态候选币池意味着不能只核验固定五个币种。实施�
 
 每次反事实决策必须：
 
-- 保留冻结的代理 system prompt 和工具 schema。
-- 从原始 user prompt 中精确删除一次 Account Summary、Performance Statistics、Current Positions、Open Orders，再注入模拟账户的完整状态。
-- 注入可用保证金、权益、已实现/未实现盈亏、绩效、所有持仓、止损止盈和挂单；不得残留原 capture 账户数值。
+- 保留冻结版本 allowlist 作为数据入口边界，但 LLM 使用独立版本化的紧凑 system prompt 与工具 schema。
+- 不拼接原始 user prompt；从已解析快照和滚动时间线重新生成完整输入，从结构上杜绝 Account Summary、Performance Statistics、Current Positions、Open Orders 的捕获值泄漏。
+- 注入可用保证金、权益、已实现/未实现盈亏、所有持仓、止损止盈和挂单；捕获账户字典不进入 builder。
 - 使用当前决策时点可见的动态候选币和闭合 K 线；形成中周期单独标识。
 - `decision_id = hash(agent, prompt_version, request_id, simulated_state_hash, provider_config_hash)`，保证缓存和重跑一致。
 
@@ -466,7 +477,7 @@ Vergex 的动态候选币池意味着不能只核验固定五个币种。实施�
 
 ## 15. 预定执行命令
 
-以下是实施完成后的目标命令接口，具体 flag 可在不改变语义的情况下按现有 CLI 风格调整：
+以下为已经实现并验证的命令接口：
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
@@ -475,27 +486,24 @@ Vergex 的动态候选币池意味着不能只核验固定五个币种。实施�
   --db alpha_backtest_lab.sqlite --agents ai500 Nexus \
   --sample-per-day 1 --batch-size 4 --output reports/vergex/data-audit.json
 
-.venv/bin/python scripts/run_vergex_counterfactual.py \
-  --db alpha_backtest_lab.sqlite --agent ai500 --mode code \
-  --split-manifest configs/vergex/ai500-splits.json --output reports/vergex/ai500-code
-
-.venv/bin/python scripts/run_vergex_counterfactual.py \
-  --db alpha_backtest_lab.sqlite --agent Nexus --mode code \
-  --split-manifest configs/vergex/nexus-splits.json --output reports/vergex/nexus-code
-
 .venv/bin/python scripts/run_vergex_walkforward.py \
-  --agents ai500 Nexus --stress-grid configs/vergex/stress-grid.json \
-  --output reports/vergex/walkforward
+  --db alpha_backtest_lab.sqlite --agent ai500 \
+  --version-manifest configs/vergex/version-manifest.json \
+  --split-manifest configs/vergex/ai500-splits.json --batch-size 4 \
+  --output reports/vergex/ai500-walkforward.json
+
+.venv/bin/python scripts/replay_vergex_oos.py \
+  --db alpha_backtest_lab.sqlite \
+  --walkforward-report reports/vergex/ai500-walkforward.json --batch-size 4 \
+  --output reports/vergex/ai500-oos-replay.json
+
+.venv/bin/python scripts/run_vergex_llm_backtest.py \
+  --db alpha_backtest_lab.sqlite --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json --preflight
 
 .venv/bin/python scripts/run_vergex_llm_staged.py \
-  --agent ai500 --stage preflight --provider ollama --model deepseek-v4-flash:cloud
-
-.venv/bin/python scripts/run_vergex_llm_staged.py \
-  --agent ai500 --stage schema --max-requests 10 --max-budget-usd 1 \
-  --allow-network --provider ollama --model deepseek-v4-flash:cloud
-
-.venv/bin/python scripts/compare_vergex_reports.py \
-  --input reports/vergex --output reports/vergex/comparison.json
+  --db alpha_backtest_lab.sqlite --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json --execute-llm
 ```
 
 Nexus 的 LLM 阶段使用同样命令并替换 `--agent Nexus`。命令不得默认启用网络，不得默认扩大请求数。

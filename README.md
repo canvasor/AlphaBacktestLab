@@ -33,6 +33,9 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - NOFX 代码策略 4 折 walk-forward，以及费用、滑点和执行延迟联合压力测试。
 - NOFX LLM 10+30 分阶段 runner；schema/token gate 未通过时自动停止扩批。
 - NOFX OOS 15m prompt 行情与 Hyperliquid 的有界、流式价格一致性审计。
+- Vergex ai500/Nexus 多版本 parser、组合模拟账户、代码策略及 4 折 walk-forward。
+- Vergex 冻结 OOS 独立重放、实际交易标的行情需求清单和 fail-closed 部署 gate。
+- Vergex Ollama Cloud 原生工具调用、紧凑账户/行情 prompt 和 10+30 分阶段代码/LLM 对比。
 
 暂未实现：
 
@@ -87,6 +90,26 @@ LLM 分阶段 gate：
 ```
 
 `--provider openai` 会自动读取项目根目录 `.env`，但真实调用还必须显式增加 `--execute-llm`。分阶段 runner 默认最多先发 10 次，gate 通过后才允许额外 30 次；每阶段缓存独立。
+
+Vergex 的详细开发记录、当前 gate 结论和可复现命令见
+[docs/vergex-ai500-nexus-backtest-development-plan.md](docs/vergex-ai500-nexus-backtest-development-plan.md)
+与 [docs/vergex-llm-runbook.md](docs/vergex-llm-runbook.md)。无网络 preflight：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_backtest.py \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --preflight
+```
+
+真实 LLM 分阶段 gate（最多先 10 次，通过后额外 30 次）：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_staged.py \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --execute-llm
+```
 
 ## 接口约定
 

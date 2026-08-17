@@ -49,6 +49,27 @@ class VergexActionsTest(unittest.TestCase):
                 )
             )
 
+    def test_managed_risk_open_does_not_require_model_sizing(self):
+        action = parse_action_response(
+            response("open_long", '{"symbol":"BTCUSDT","leverage":2}'),
+            managed_risk=True,
+        )[0]
+
+        self.assertIsNone(action.quantity)
+        self.assertIsNone(action.stop_loss)
+        with self.assertRaisesRegex(VergexActionError, "missing_argument"):
+            parse_action_response(response("open_long", '{"symbol":"BTCUSDT","leverage":2}'))
+
+    def test_managed_risk_rejects_fields_outside_advertised_tool_schema(self):
+        for name, arguments in (
+            ("watch", '{"symbol":"BTCUSDT","reasoning":"extra"}'),
+            ("open_long", '{"symbol":"BTCUSDT","leverage":2,"quantity":1}'),
+            ("update_stop_loss", '{"symbol":"BTCUSDT","side":"LONG",'
+             '"stop_loss":99,"position_id":"position-1"}'),
+        ):
+            with self.subTest(name=name), self.assertRaises(VergexActionError):
+                parse_action_response(response(name, arguments), managed_risk=True)
+
     def test_context_fails_closed_for_non_candidate_and_wrong_position(self):
         action = parse_action_response(
             response("open_short", '{"symbol":"BTCUSDT","quantity":10,"leverage":2}')

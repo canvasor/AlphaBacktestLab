@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import unittest
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+from alpha_backtest_lab.market import Candle, RollingMarketState, TimeframeSnapshot
+from alpha_backtest_lab.nofx.llm import OllamaCloudProvider
+from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
+from alpha_backtest_lab.vergex.actions import parse_action_response
+from alpha_backtest_lab.vergex.compact_prompt import VergexCompactPromptBuilder
+from alpha_backtest_lab.vergex.llm import VergexLlmPolicy
+from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
+from alpha_backtest_lab.vergex.profiles import AI500_PROFILE, NEXUS_PROFILE
+from alpha_backtest_lab.vergex.parser import parse_vergex_prompt
+
+from tests.test_vergex_parser import prompt, request
+
+
+class Response:
+    status_code = 200
+
+    def __init__(self, name: str, arguments: dict[str, object]) -> None:
+        self.payload = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": name, "arguments": arguments}}],
+            },
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 100,
+            "eval_count": 20,
+        }
+
+    @staticmethod
+    def raise_for_status() -> None:
+        return None
+
+    def json(self) -> dict[str, object]:
+        return self.payload
+
+
+class VergexLlmTest(unittest.TestCase):
+    def test_ollama_transmits_tools_and_normalizes_native_tool_call(self):
+        captured = request(prompt())
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1",
+            api_key="secret",
+            model="deepseek-v4-flash:cloud",
+            thinking_mode="disabled",
+        )
+        with patch(
+            "alpha_backtest_lab.nofx.llm.requests.post",
+            return_value=Response("watch", {"symbol": "BTCUSDT"}),
+        ) as post:
+            result = provider.complete(captured)
+
+        self.assertEqual("watch", parse_action_response(result.content)[0].name)
+        self.assertEqual("watch", post.call_args.kwargs["json"]["tools"][0]["function"]["name"])
+        self.assertFalse(post.call_args.kwargs["json"]["think"])
+
+    def test_compact_prompt_uses_simulated_account_and_completed_market(self):
+        snapshot = parse_vergex_prompt(request(prompt()))
+        market = RollingMarketState(
+            decision_delay_minutes=NEXUS_PROFILE.decision_delay_minutes,
+            decision_timeframe=NEXUS_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        account = PortfolioAccount(PortfolioConfig(initial_equity=12_345)).snapshot(
+            snapshot.market_time
+        )
+
+        rendered = VergexCompactPromptBuilder().render(
+            snapshot, account, market, NEXUS_PROFILE
+        )
+
+        self.assertIn('"balance":12345.0', rendered)
+        self.assertIn('"equity":12345.0', rendered)
+        self.assertNotIn("Initial Balance", rendered)
+        self.assertNotIn("Performance Statistics", rendered)
+        self.assertIn('"t":"2026-01-01T00:00:00+00:00"', rendered)
+
+    def test_policy_replaces_model_sizing_with_bounded_atr_risk(self):
+        snapshot = market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=AI500_PROFILE.decision_delay_minutes,
+            decision_timeframe=AI500_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        account = PortfolioAccount().snapshot(snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1",
+            api_key="secret",
+            model="deepseek-v4-flash:cloud",
+            thinking_mode="disabled",
+        )
+        policy = VergexLlmPolicy(AI500_PROFILE, provider, max_provider_calls=1)
+        with patch(
+            "alpha_backtest_lab.nofx.llm.requests.post",
+            return_value=Response(
+                "open_long",
+                {"symbol": "BTCUSDT", "leverage": 5},
+            ),
+        ) as post:
+            action = policy.decide(snapshot, account, market)[0]
+
+        risk = (snapshot.symbols["BTCUSDT"].current_price - action.stop_loss) * action.quantity
+        self.assertLessEqual(risk, 47.5 + 1e-9)
+        self.assertEqual("COINS", action.quantity_type)
+        self.assertGreater(action.take_profit, snapshot.symbols["BTCUSDT"].current_price)
+        self.assertLess(policy.stats()["max_estimated_prompt_tokens"], 10_000)
+        self.assertEqual(
+            "open_long", post.call_args.kwargs["json"]["tools"][2]["function"]["name"]
+        )
+
+    def test_excluded_symbol_is_an_invalid_llm_response(self):
+        snapshot = market_snapshot(excluded=True)
+        market = RollingMarketState(
+            decision_delay_minutes=AI500_PROFILE.decision_delay_minutes,
+            decision_timeframe=AI500_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        policy = VergexLlmPolicy(AI500_PROFILE, provider, max_provider_calls=1)
+        with patch(
+            "alpha_backtest_lab.nofx.llm.requests.post",
+            return_value=Response("open_long", {"symbol": "BTCUSDT", "leverage": 2}),
+        ):
+            actions = policy.decide(
+                snapshot, PortfolioAccount().snapshot(snapshot.market_time), market
+            )
+
+        self.assertEqual((), actions)
+        self.assertEqual(1, policy.stats()["invalid_responses"])
+
+
+def market_snapshot(*, excluded: bool = False) -> VergexSnapshot:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    bars = tuple(
+        Candle(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            timestamp=start + timedelta(minutes=15 * index),
+            open=100 + index * 0.5,
+            high=101.5 + index * 0.5,
+            low=99 + index * 0.5,
+            close=101 + index * 0.5,
+            volume=100 + index,
+            observed_at=start + timedelta(hours=5),
+            source_request_id=1,
+        )
+        for index in range(20)
+    )
+    market_time = bars[-1].close_time
+    symbol = VergexSymbolSnapshot(
+        symbol="BTCUSDT",
+        current_price=bars[-1].close,
+        open_interest_latest=1000,
+        open_interest_average=None,
+        funding_rate=0.0001,
+        timeframes={"15m": TimeframeSnapshot(timeframe="15m", candles=bars)},
+        ai500_score=80,
+        min_order_notional=5,
+        min_order_quantity=0.001,
+    )
+    return VergexSnapshot(
+        request_id=1,
+        captured_at=market_time,
+        market_time=market_time,
+        agent_name="ai500",
+        account={"captured_equity": "16"},
+        performance={"captured_return": "999"},
+        positions=(),
+        open_orders=(),
+        symbols={"BTCUSDT": symbol},
+        excluded_symbols=frozenset({"BTCUSDT"}) if excluded else frozenset(),
+        system_prompt_sha256="a" * 64,
+        strategy_rule_sha256="b" * 64,
+        tools_schema_sha256="c" * 64,
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

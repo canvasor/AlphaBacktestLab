@@ -255,6 +255,9 @@ class OllamaCloudProvider(OpenAICompatibleProvider):
                 }
                 if self.thinking_mode is not None:
                     body["think"] = self.thinking_mode == "enabled"
+                tools = _request_tools(request)
+                if tools:
+                    body["tools"] = tools
                 response = requests.post(
                     f"{self.api_base}/api/chat",
                     headers={
@@ -315,7 +318,7 @@ class OllamaCloudProvider(OpenAICompatibleProvider):
     def cache_key(self, request: NofxRequest) -> str:
         material = "\0".join(
             (
-                "ollama-native-chat-v2",
+                "ollama-native-chat-v3",
                 self.api_base,
                 self.model,
                 str(self.max_output_tokens),
@@ -324,6 +327,12 @@ class OllamaCloudProvider(OpenAICompatibleProvider):
                 self.strategy_suffix,
                 request.system_prompt,
                 request.user_prompt,
+                json.dumps(
+                    _request_tools(request),
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
             )
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -412,11 +421,51 @@ def extract_ollama_content(
     except (KeyError, TypeError) as exc:
         raise LlmDecisionError("response does not contain message.content") from exc
     thinking_present = isinstance(thinking, str) and bool(thinking.strip())
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        normalized: list[dict[str, Any]] = []
+        for index, call in enumerate(tool_calls):
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                raise LlmDecisionError(f"invalid Ollama tool call at index {index}")
+            function = call["function"]
+            name = function.get("name")
+            arguments = function.get("arguments")
+            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                raise LlmDecisionError(f"invalid Ollama tool function at index {index}")
+            normalized.append(
+                {
+                    "id": str(call.get("id") or f"ollama_{index}"),
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+            )
+        content = json.dumps(
+            {"choices": [{"message": {"content": content or "", "tool_calls": normalized}}]},
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
     if (not isinstance(content, str) or not content.strip()) and allow_reasoning and thinking_present:
         content = thinking
     if not isinstance(content, str) or not content.strip():
         raise LlmDecisionError("response content is empty")
     return content, thinking_present
+
+
+def _request_tools(request: Any) -> list[dict[str, Any]]:
+    raw = getattr(request, "raw_request_json", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LlmDecisionError("request tools JSON is invalid") from exc
+    tools = payload.get("tools") if isinstance(payload, dict) else None
+    if tools is None:
+        return []
+    if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+        raise LlmDecisionError("request tools must be a JSON array of objects")
+    return tools
 
 
 def _ollama_native_base(api_base: str) -> str:
