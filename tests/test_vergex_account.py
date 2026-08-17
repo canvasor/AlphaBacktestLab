@@ -4,7 +4,11 @@ import unittest
 from datetime import UTC, datetime
 
 from alpha_backtest_lab.market import Candle
-from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
+from alpha_backtest_lab.vergex.account import (
+    PortfolioAccount,
+    PortfolioConfig,
+    PortfolioPosition,
+)
 from alpha_backtest_lab.vergex.actions import VergexAction
 
 
@@ -47,6 +51,29 @@ def open_action(*, fraction: float = 1.0) -> VergexAction:
 
 
 class VergexPortfolioAccountTest(unittest.TestCase):
+    def test_snapshot_position_order_does_not_depend_on_hashed_id(self):
+        account = PortfolioAccount()
+        opened = datetime(2026, 1, 1, tzinfo=UTC)
+        for position_id, symbol in (("aaa", "ETHUSDT"), ("zzz", "BTCUSDT")):
+            account.positions[position_id] = PortfolioPosition(
+                position_id=position_id,
+                symbol=symbol,
+                side="long",
+                opened_at=opened,
+                entry_price=100,
+                quantity=1,
+                leverage=2,
+                stop_loss=90,
+                take_profit=None,
+                take_profit_fraction=1,
+                entry_fees=0,
+                entry_slippage_cost=0,
+            )
+
+        snapshot = account.snapshot(opened)
+
+        self.assertEqual(["BTCUSDT", "ETHUSDT"], [item.symbol for item in snapshot.positions])
+
     def test_fills_at_next_five_minute_open_with_stable_id(self):
         config = PortfolioConfig(
             fee_bps=0, slippage_bps=0, execution_timeframe="5m", risk_fraction=0.01

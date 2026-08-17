@@ -240,8 +240,27 @@ class PortfolioAccount:
             margin_used=margin,
             unrealized_pnl=unrealized,
             realized_pnl=self.balance - self.config.initial_equity,
-            positions=tuple(self.positions[key] for key in sorted(self.positions)),
-            pending_orders=tuple(self.pending_orders[key] for key in sorted(self.pending_orders)),
+            positions=tuple(
+                sorted(
+                    self.positions.values(),
+                    key=lambda position: (
+                        position.symbol,
+                        position.opened_at,
+                        position.position_id,
+                    ),
+                )
+            ),
+            pending_orders=tuple(
+                sorted(
+                    self.pending_orders.values(),
+                    key=lambda order: (
+                        str(order.action.symbol or ""),
+                        order.submitted_at,
+                        order.sequence,
+                        order.order_id,
+                    ),
+                )
+            ),
         )
 
     def finalize(self, as_of: datetime) -> None:

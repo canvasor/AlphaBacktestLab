@@ -294,7 +294,10 @@ class NexusTrendStrategy:
         dataset = market.to_dataset()
         if account.pending_orders:
             return ()
-        for position in account.positions:
+        for position in sorted(
+            account.positions,
+            key=lambda item: (item.symbol, item.opened_at, item.position_id),
+        ):
             bars = dataset.series(position.symbol, "1h")
             features = build_features(bars)
             if len(features) < 2:
@@ -385,7 +388,10 @@ class NexusTrendStrategy:
 
 
 def _ai500_exit(account: PortfolioSnapshot, dataset: MarketDataset) -> VergexAction | None:
-    for position in account.positions:
+    for position in sorted(
+        account.positions,
+        key=lambda item: (item.symbol, item.opened_at, item.position_id),
+    ):
         bars = dataset.series(position.symbol, "1h")
         features = build_features(bars)
         if not features or features[-1].ema20 is None:
