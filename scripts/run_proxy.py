@@ -43,6 +43,7 @@ def main() -> None:
         capture_delay_seconds_max=env_cfg.capture_delay_seconds_max,
         log_level=env_cfg.log_level,
         log_format=env_cfg.log_format,
+        capture_spool_dir=env_cfg.capture_spool_dir,
     )
     server = create_server(cfg)
     logger.info("proxy listening host=%s port=%d mode=%s db=%s", cfg.host, server.server_address[1], cfg.mode, cfg.db_path)

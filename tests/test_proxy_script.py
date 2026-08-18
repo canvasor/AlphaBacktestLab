@@ -31,6 +31,44 @@ class AlphaProxyScriptTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("Extract original Prompt logic", result.stdout)
 
+    def test_replay_capture_spool_help_works_when_invoked_by_path(self):
+        result = subprocess.run(
+            [sys.executable, "scripts/replay_capture_spool.py", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("Replay pending proxy capture spool records", result.stdout)
+
+    def test_replay_capture_spool_returns_nonzero_and_retains_failed_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "proxy.sqlite"
+            spool_dir = Path(tmpdir) / "spool"
+            pending_dir = spool_dir / "pending"
+            pending_dir.mkdir(parents=True)
+            malformed = pending_dir / "bad.json"
+            malformed.write_text("not-json", encoding="utf-8")
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/replay_capture_spool.py",
+                    "--db",
+                    str(db_path),
+                    "--spool-dir",
+                    str(spool_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertIn("failed=1", result.stdout)
+            self.assertTrue(malformed.exists())
+
     def test_extract_prompt_logic_out_dir_writes_only_markdown_reports(self):
         spec = importlib.util.spec_from_file_location("extract_prompt_logic_script", "scripts/extract_prompt_logic.py")
         self.assertIsNotNone(spec)

@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .capture_spool import CaptureSpool
 from .config import ProxyConfig
 from .logging_config import RequestContext, get_logger, new_request_id, set_request_context
 from .prompt_parser import ParsedPrompt, _clean_agent_name, _clean_platform_name, parse_chat_completion_request
@@ -180,6 +181,34 @@ def create_server(cfg: ProxyConfig) -> ThreadingHTTPServer:
                         store.close()
                 except Exception as exc:
                     log.error("failed to save capture: %s", exc, exc_info=True)
+                    try:
+                        spooled = CaptureSpool(
+                            db_path=cfg.db_path,
+                            spool_dir=cfg.capture_spool_dir,
+                        ).persist_capture(
+                            parsed=parsed,
+                            raw_request=body,
+                            raw_response=response_payload,
+                            endpoint=request_path.rstrip("/"),
+                            mode=cfg.mode,
+                            upstream_model=upstream_model,
+                            latency_ms=latency_ms,
+                            response_error=error,
+                            capture_error=exc,
+                        )
+                        log.warning(
+                            "capture persisted to fallback spool id=%s path=%s",
+                            spooled.spool_id,
+                            spooled.path,
+                        )
+                    except Exception as spool_exc:
+                        log.critical(
+                            "failed to persist capture to fallback spool after database error: "
+                            "db_error=%s spool_error=%s",
+                            exc,
+                            spool_exc,
+                            exc_info=True,
+                        )
 
                 if body.get("stream") is True:
                     self._send_stream(response_payload, status=status_code, error=error)

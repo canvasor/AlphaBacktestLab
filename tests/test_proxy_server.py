@@ -7,8 +7,10 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
+from alpha_backtest_lab.proxy.capture_spool import CaptureSpool
 from alpha_backtest_lab.proxy.config import ProxyConfig
 from alpha_backtest_lab.proxy.server import create_server
+from alpha_backtest_lab.proxy.store import ProxyStore
 
 
 def _read_sse_payloads(response):
@@ -701,6 +703,114 @@ class AlphaProxyServerTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 uniform.assert_called_once_with(15.0, 30.0)
                 sleep.assert_called_once_with(18.75)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+    def test_capture_save_failure_spools_full_payload_and_returns_200(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "proxy.sqlite"
+            spool_dir = Path(tmpdir) / "capture-spool"
+            cfg = ProxyConfig(
+                db_path=str(db_path),
+                host="127.0.0.1",
+                port=0,
+                mode="capture",
+                local_api_key=None,
+                require_auth=False,
+                upstream_api_key=None,
+                upstream_api_base=None,
+                upstream_model=None,
+                timeout_seconds=10,
+                capture_spool_dir=str(spool_dir),
+            )
+            request_body = {
+                "model": "deepseek-v4-pro",
+                "messages": [
+                    {"role": "system", "content": "system prompt"},
+                    {"role": "user", "content": "### ZECUSDT"},
+                ],
+            }
+            httpd = create_server(cfg)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.object(
+                    ProxyStore,
+                    "save_capture",
+                    side_effect=sqlite3.OperationalError("database is locked"),
+                ):
+                    conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+                    conn.request(
+                        "POST",
+                        "/vergex/nexus/v1/chat/completions",
+                        body=json.dumps(request_body),
+                        headers={"content-type": "application/json"},
+                    )
+                    response = conn.getresponse()
+                    response_payload = json.loads(response.read().decode("utf-8"))
+                    status = response.status
+                    conn.close()
+
+                self.assertEqual(200, status)
+                pending = list((spool_dir / "pending").glob("*.json"))
+                self.assertEqual(1, len(pending))
+                record = json.loads(pending[0].read_text(encoding="utf-8"))
+                self.assertEqual(request_body, record["capture"]["raw_request"])
+                self.assertEqual(response_payload, record["capture"]["raw_response"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+    def test_capture_and_spool_failure_still_returns_200_and_logs_critical(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "proxy.sqlite"
+            cfg = ProxyConfig(
+                db_path=str(db_path),
+                host="127.0.0.1",
+                port=0,
+                mode="capture",
+                local_api_key=None,
+                require_auth=False,
+                upstream_api_key=None,
+                upstream_api_base=None,
+                upstream_model=None,
+                timeout_seconds=10,
+                capture_spool_dir=str(Path(tmpdir) / "capture-spool"),
+            )
+            request_body = {
+                "model": "deepseek-v4-pro",
+                "messages": [{"role": "user", "content": "### ZECUSDT"}],
+            }
+            httpd = create_server(cfg)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.object(
+                    ProxyStore,
+                    "save_capture",
+                    side_effect=sqlite3.OperationalError("database is locked"),
+                ), patch.object(
+                    CaptureSpool,
+                    "persist_capture",
+                    side_effect=OSError("disk unavailable"),
+                ), self.assertLogs("alpha_proxy.server", level="CRITICAL") as logs:
+                    conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+                    conn.request(
+                        "POST",
+                        "/vergex/nexus/v1/chat/completions",
+                        body=json.dumps(request_body),
+                        headers={"content-type": "application/json"},
+                    )
+                    response = conn.getresponse()
+                    response.read()
+                    status = response.status
+                    conn.close()
+
+                self.assertEqual(200, status)
+                self.assertTrue(any("disk unavailable" in line for line in logs.output))
             finally:
                 httpd.shutdown()
                 httpd.server_close()
