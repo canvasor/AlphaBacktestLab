@@ -269,8 +269,13 @@ def main() -> int:
             "passed": False,
             "checks": {
                 "strategy": strategy_gate,
-                "independent_market": False,
+                "prompt_market_data": bool(data_gate["passed"]),
                 "llm_or_code_selection_complete": False,
+            },
+            "market_data_policy": {
+                "mode": "captured_prompt_only",
+                "external_backfill": False,
+                "external_audit_required": False,
             },
             "action": "remain_in_research_mode",
         },

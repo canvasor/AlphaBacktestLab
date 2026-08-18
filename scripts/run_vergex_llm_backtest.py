@@ -120,9 +120,16 @@ def main() -> int:
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
+            "prompt_data_gate": frozen["data_gate"],
+            "market_data_policy": {
+                "mode": "captured_prompt_only",
+                "external_backfill": False,
+                "external_audit_required": False,
+            },
             "external_audit": {
                 "path": args.external_audit,
                 "provided": external_audit is not None,
+                "required_for_gate": False,
                 "gate_passed": bool(external_audit and external_audit["gate"]["passed"]),
                 "integrity_passed": bool(
                     external_audit
@@ -176,7 +183,10 @@ def main() -> int:
     _enforce_cache_limit(cache_path, args.max_cache_mib)
     body = result.to_dict(args.include_equity_curve)
     selection = _selection(
-        body["accounts"], body["policies"], external_audit=external_audit
+        body["accounts"],
+        body["policies"],
+        prompt_data_gate=frozen["data_gate"],
+        external_audit=external_audit,
     )
     report = {
         "schema_version": 1,
@@ -231,6 +241,17 @@ def _load_frozen_report(
         raise SystemExit("walk-forward report database identity does not match --db")
     if not report.get("versions") or not report.get("final_config"):
         raise SystemExit("walk-forward report is missing frozen versions or final config")
+    data_gate = report.get("data_gate")
+    if not isinstance(data_gate, dict) or not isinstance(data_gate.get("passed"), bool):
+        raise SystemExit("walk-forward report is missing a valid prompt data gate")
+    checks = data_gate.get("checks")
+    required_checks = {"requests_present", "parse_ratio"}
+    if (
+        not isinstance(checks, dict)
+        or not required_checks.issubset(checks)
+        or data_gate["passed"] is not all(value is True for value in checks.values())
+    ):
+        raise SystemExit("walk-forward report prompt data gate is inconsistent")
     return report
 
 
@@ -246,9 +267,13 @@ def _selection(
     accounts: dict[str, dict[str, Any]],
     policies: dict[str, dict[str, Any]],
     *,
+    prompt_data_gate: dict[str, Any] | None = None,
     external_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gates: dict[str, dict[str, Any]] = {}
+    prompt_data_passed = bool(
+        prompt_data_gate and prompt_data_gate.get("passed") is True
+    )
     verified_symbols = verified_external_symbols(external_audit)
     external_report_usable = bool(
         external_audit
@@ -268,8 +293,9 @@ def _selection(
             }
         ) if isinstance(trades, list) else []
         missing_symbols = sorted(set(traded_symbols) - verified_symbols)
-        market_gate = {
-            "passed": external_report_usable and bool(traded_symbols) and not missing_symbols,
+        external_diagnostic = {
+            "required_for_gate": False,
+            "provided": external_audit is not None,
             "report_usable": external_report_usable,
             "report_all_symbols_passed": bool(
                 external_audit and external_audit.get("gate", {}).get("passed")
@@ -277,6 +303,13 @@ def _selection(
             "traded_symbols": traded_symbols,
             "verified_symbols": sorted(verified_symbols),
             "missing_symbols": missing_symbols,
+        }
+        market_gate = {
+            "passed": prompt_data_passed,
+            "mode": "captured_prompt_only",
+            "external_backfill": False,
+            "missing_data_policy": "leave_missing_and_skip_unavailable_signals",
+            "data_gate": prompt_data_gate,
         }
         checks = {
             "minimum_trades": int(metrics["trade_count"]) >= 30,
@@ -287,7 +320,7 @@ def _selection(
             or (profit_factor is not None and float(profit_factor) >= 1.1),
             "max_drawdown": float(metrics["max_drawdown_pct"]) <= 10,
             "cost_2x_positive": float(metrics["stress_2x_cost_return_pct"]) > 0,
-            "independent_market": market_gate["passed"],
+            "prompt_market_data": market_gate["passed"],
         }
         if name == "llm":
             stats = policies[name]
@@ -297,7 +330,8 @@ def _selection(
         gates[name] = {
             "passed": all(checks.values()),
             "checks": checks,
-            "external_market": market_gate,
+            "market_data": market_gate,
+            "external_market_diagnostic": external_diagnostic,
         }
     eligible = [name for name, gate in gates.items() if gate["passed"]]
     winner = (
@@ -309,6 +343,11 @@ def _selection(
         "winner": winner,
         "gates": gates,
         "deployment_allowed": winner is not None,
+        "market_data_policy": {
+            "mode": "captured_prompt_only",
+            "external_backfill": False,
+            "external_audit_required": False,
+        },
         "action": "eligible_for_paper_trading" if winner else "remain_in_research_mode",
     }
 

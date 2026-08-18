@@ -35,7 +35,7 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - NOFX LLM 10+30 分阶段 runner；schema/token gate 未通过时自动停止扩批。
 - NOFX OOS 15m prompt 行情与 Hyperliquid 的有界、流式价格一致性审计。
 - Vergex ai500/Nexus 多版本 parser、组合模拟账户、代码策略及 4 折 walk-forward。
-- Vergex 冻结 OOS 独立重放、实际交易标的行情需求清单和 fail-closed 部署 gate。
+- Vergex 冻结 OOS 独立重放、prompt 原生数据硬门禁，以及不回填行情的可选外部差异诊断。
 - Vergex Ollama Cloud 原生工具调用、紧凑账户/行情 prompt 和 10+30 分阶段代码/LLM 对比。
 
 暂未实现：

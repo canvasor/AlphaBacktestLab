@@ -35,7 +35,7 @@ class VergexLlmBacktestTest(unittest.TestCase):
         selection = _selection(accounts, policies)
 
         self.assertFalse(selection["gates"]["llm"]["checks"]["llm_validity"])
-        self.assertFalse(selection["gates"]["llm"]["checks"]["independent_market"])
+        self.assertFalse(selection["gates"]["llm"]["checks"]["prompt_market_data"])
         self.assertFalse(selection["deployment_allowed"])
 
     def test_positive_no_loss_sample_passes_pf_but_not_trade_gate(self):
@@ -54,14 +54,17 @@ class VergexLlmBacktestTest(unittest.TestCase):
         }
 
         gate = _selection(
-            accounts, {"code": {}}, external_audit=external_audit()
+            accounts,
+            {"code": {}},
+            prompt_data_gate=prompt_data_gate(),
+            external_audit=external_audit(),
         )["gates"]["code"]
 
         self.assertTrue(gate["checks"]["profit_factor"])
         self.assertFalse(gate["checks"]["minimum_trades"])
         self.assertFalse(gate["passed"])
 
-    def test_external_market_gate_is_fail_closed_by_default(self):
+    def test_prompt_market_data_gate_is_fail_closed_by_default(self):
         accounts = {
             "code": {
                 "metrics": {
@@ -77,13 +80,16 @@ class VergexLlmBacktestTest(unittest.TestCase):
         }
 
         blocked = _selection(accounts, {"code": {}})
-        allowed = _selection(accounts, {"code": {}}, external_audit=external_audit())
+        allowed = _selection(
+            accounts, {"code": {}}, prompt_data_gate=prompt_data_gate()
+        )
 
         self.assertFalse(blocked["deployment_allowed"])
-        self.assertFalse(blocked["gates"]["code"]["checks"]["independent_market"])
+        self.assertFalse(blocked["gates"]["code"]["checks"]["prompt_market_data"])
         self.assertTrue(allowed["deployment_allowed"])
+        self.assertFalse(allowed["market_data_policy"]["external_audit_required"])
 
-    def test_external_market_gate_rejects_unverified_traded_symbol(self):
+    def test_external_market_is_diagnostic_and_does_not_backfill(self):
         accounts = {
             "code": {
                 "metrics": {
@@ -99,11 +105,17 @@ class VergexLlmBacktestTest(unittest.TestCase):
         }
 
         gate = _selection(
-            accounts, {"code": {}}, external_audit=external_audit()
+            accounts,
+            {"code": {}},
+            prompt_data_gate=prompt_data_gate(),
+            external_audit=external_audit(),
         )["gates"]["code"]
 
-        self.assertFalse(gate["passed"])
-        self.assertEqual(["ETHUSDT"], gate["external_market"]["missing_symbols"])
+        self.assertTrue(gate["passed"])
+        self.assertFalse(gate["market_data"]["external_backfill"])
+        self.assertEqual(
+            ["ETHUSDT"], gate["external_market_diagnostic"]["missing_symbols"]
+        )
 
     def test_partial_report_allows_an_account_using_only_verified_symbols(self):
         accounts = {
@@ -122,10 +134,17 @@ class VergexLlmBacktestTest(unittest.TestCase):
         report = external_audit()
         report["gate"] = {"passed": False, "integrity_passed": True}
 
-        gate = _selection(accounts, {"code": {}}, external_audit=report)["gates"]["code"]
+        gate = _selection(
+            accounts,
+            {"code": {}},
+            prompt_data_gate=prompt_data_gate(),
+            external_audit=report,
+        )["gates"]["code"]
 
         self.assertTrue(gate["passed"])
-        self.assertFalse(gate["external_market"]["report_all_symbols_passed"])
+        self.assertFalse(
+            gate["external_market_diagnostic"]["report_all_symbols_passed"]
+        )
 
 
 def external_audit() -> dict[str, object]:
@@ -134,6 +153,14 @@ def external_audit() -> dict[str, object]:
         "audit": {
             "by_symbol": {"BTCUSDT": {"gate": {"passed": True}}},
         },
+    }
+
+
+def prompt_data_gate() -> dict[str, object]:
+    return {
+        "passed": True,
+        "checks": {"requests_present": True, "parse_ratio": True},
+        "parse_ratio": 1.0,
     }
 
 
