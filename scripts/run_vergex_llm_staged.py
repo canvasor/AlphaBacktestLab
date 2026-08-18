@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
     parser.add_argument("--walkforward-report", required=True)
+    parser.add_argument("--external-audit")
     parser.add_argument("--output-dir", default="reports/vergex_llm_stages")
     parser.add_argument("--cache-dir", default="/tmp/vergex_llm_stages")
     parser.add_argument("--stage1-decisions", type=int, default=10)
@@ -205,7 +206,7 @@ def _build_batch_command(
     cache: Path,
     report: Path,
 ) -> list[str]:
-    return [
+    command = [
         sys.executable,
         str(BACKTEST_SCRIPT),
         "--db",
@@ -236,6 +237,9 @@ def _build_batch_command(
         "--output",
         str(report),
     ]
+    if args.external_audit:
+        command.extend(["--external-audit", args.external_audit])
+    return command
 
 
 def _seed_stage2_cache(stage1: Path, stage2: Path) -> None:

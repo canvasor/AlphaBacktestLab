@@ -48,12 +48,13 @@ class VergexLlmBacktestTest(unittest.TestCase):
                     "net_pnl": 100,
                     "max_drawdown_pct": 1,
                     "stress_2x_cost_return_pct": 0.5,
-                }
+                },
+                "trades": [{"symbol": "BTCUSDT"}],
             }
         }
 
         gate = _selection(
-            accounts, {"code": {}}, independent_market_passed=True
+            accounts, {"code": {}}, external_audit=external_audit()
         )["gates"]["code"]
 
         self.assertTrue(gate["checks"]["profit_factor"])
@@ -70,18 +71,70 @@ class VergexLlmBacktestTest(unittest.TestCase):
                     "net_pnl": 100,
                     "max_drawdown_pct": 1,
                     "stress_2x_cost_return_pct": 0.5,
-                }
+                },
+                "trades": [{"symbol": "BTCUSDT"}],
             }
         }
 
         blocked = _selection(accounts, {"code": {}})
-        allowed = _selection(
-            accounts, {"code": {}}, independent_market_passed=True
-        )
+        allowed = _selection(accounts, {"code": {}}, external_audit=external_audit())
 
         self.assertFalse(blocked["deployment_allowed"])
         self.assertFalse(blocked["gates"]["code"]["checks"]["independent_market"])
         self.assertTrue(allowed["deployment_allowed"])
+
+    def test_external_market_gate_rejects_unverified_traded_symbol(self):
+        accounts = {
+            "code": {
+                "metrics": {
+                    "trade_count": 30,
+                    "total_return_pct": 1,
+                    "profit_factor": 1.2,
+                    "net_pnl": 100,
+                    "max_drawdown_pct": 1,
+                    "stress_2x_cost_return_pct": 0.5,
+                },
+                "trades": [{"symbol": "ETHUSDT"}],
+            }
+        }
+
+        gate = _selection(
+            accounts, {"code": {}}, external_audit=external_audit()
+        )["gates"]["code"]
+
+        self.assertFalse(gate["passed"])
+        self.assertEqual(["ETHUSDT"], gate["external_market"]["missing_symbols"])
+
+    def test_partial_report_allows_an_account_using_only_verified_symbols(self):
+        accounts = {
+            "code": {
+                "metrics": {
+                    "trade_count": 30,
+                    "total_return_pct": 1,
+                    "profit_factor": 1.2,
+                    "net_pnl": 100,
+                    "max_drawdown_pct": 1,
+                    "stress_2x_cost_return_pct": 0.5,
+                },
+                "trades": [{"symbol": "BTCUSDT"}],
+            }
+        }
+        report = external_audit()
+        report["gate"] = {"passed": False, "integrity_passed": True}
+
+        gate = _selection(accounts, {"code": {}}, external_audit=report)["gates"]["code"]
+
+        self.assertTrue(gate["passed"])
+        self.assertFalse(gate["external_market"]["report_all_symbols_passed"])
+
+
+def external_audit() -> dict[str, object]:
+    return {
+        "gate": {"passed": True},
+        "audit": {
+            "by_symbol": {"BTCUSDT": {"gate": {"passed": True}}},
+        },
+    }
 
 
 if __name__ == "__main__":

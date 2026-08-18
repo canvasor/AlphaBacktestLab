@@ -2,7 +2,7 @@
 
 ## 当前结论
 
-截至 2026-08-17，AI500、Nexus 的代码策略和 LLM 小批回测均未通过部署 gate。系统必须保持研究模式，不启动持续模拟账户。
+截至 2026-08-18，AI500、Nexus 的代码策略和 LLM 小批回测均未通过部署 gate。系统必须保持研究模式，不启动持续模拟账户。AI500 的外部行情审计已通过；Nexus 报告完整性通过，23 个交易币种中 18 个通过，整体仍未通过。
 
 | 代理/模式 | 样本 | 收益 | PF | 结论 |
 |---|---:|---:|---:|---|
@@ -36,6 +36,7 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
   --db alpha_backtest_lab.sqlite \
   --agent ai500 \
   --walkforward-report reports/vergex/ai500-walkforward.json \
+  --external-audit reports/vergex/external-market/ai500-binance-usdm.json \
   --preflight
 ```
 
@@ -48,6 +49,7 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
   --db alpha_backtest_lab.sqlite \
   --agent Nexus \
   --walkforward-report reports/vergex/nexus-walkforward.json \
+  --external-audit reports/vergex/external-market/nexus-binance-usdm.json \
   --mode compare \
   --max-decisions 10 \
   --max-provider-calls 10 \
@@ -65,6 +67,7 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
   --db alpha_backtest_lab.sqlite \
   --agent Nexus \
   --walkforward-report reports/vergex/nexus-walkforward.json \
+  --external-audit reports/vergex/external-market/nexus-binance-usdm.json \
   --output-dir reports/vergex_llm_stages \
   --cache-dir /tmp/vergex_llm_stages \
   --execute-llm
@@ -82,8 +85,33 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 
 代码或 LLM 候选都必须同时满足：至少 30 笔已平仓交易、收益为正、PF 至少 1.1、最大回撤不超过 10%、双倍成本仍为正。LLM 还必须达到至少 98% schema 有效率；实际交易标的的独立行情核验也必须通过。
 
-当前外部行情报告只导出了实际交易标的、周期和时间范围，未提供独立 K 线，因此该 gate 为 fail closed。
-当前 LLM 比较入口没有接受外部行情审计报告的参数，`independent_market` 默认且固定为 false；在独立数据适配器和审计器完成前，任何候选都不会被标为可进入模拟盘。
+先用冻结 OOS replay 生成外部行情审计。命令默认只打印预算，只有显式加入
+`--execute-network` 才会读取 Binance 官方 USD-M 归档；ZIP 只在内存中按大小上限解压，
+数据库始终以只读、keyset、正文批次不超过 8 条的方式流式读取：
+
+```bash
+.venv/bin/python scripts/audit_vergex_external_market.py \
+  --db alpha_backtest_lab.sqlite \
+  --oos-replay-report reports/vergex/ai500-oos-replay.json \
+  --output reports/vergex/external-market/ai500-binance-usdm.json \
+  --execute-network
+```
+
+随后把报告传给预检或分阶段 LLM 回测：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_backtest.py \
+  --db alpha_backtest_lab.sqlite \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --external-audit reports/vergex/external-market/ai500-binance-usdm.json \
+  --preflight
+```
+
+审计只比较动态候选池在 prompt 中实际出现的 K 线时刻，不把候选池外时段算作缺失；
+同时保留完整外部窗口数量供人工检查。报告身份、版本、OOS 窗口、周期、provider、
+逐币种 gate 必须一致，缺档、低覆盖、样本不足或价格偏差都会 fail closed。代码和 LLM
+账户分别按自己的实际交易币种检查，任何未验证币种都会阻止进入模拟盘。
 
 ## 审查清单
 

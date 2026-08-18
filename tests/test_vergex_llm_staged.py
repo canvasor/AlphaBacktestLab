@@ -19,6 +19,7 @@ class VergexLlmStagedTest(unittest.TestCase):
             db="capture.sqlite",
             agent="Nexus",
             walkforward_report="nexus.json",
+            external_audit="external.json",
             max_output_tokens=1024,
             max_estimated_prompt_tokens=10_000,
             llm_thinking_mode="disabled",
@@ -35,6 +36,7 @@ class VergexLlmStagedTest(unittest.TestCase):
         self.assertEqual("Nexus", command[command.index("--agent") + 1])
         self.assertEqual("nexus.json", command[command.index("--walkforward-report") + 1])
         self.assertEqual("10", command[command.index("--max-provider-calls") + 1])
+        self.assertEqual("external.json", command[command.index("--external-audit") + 1])
 
     def test_schema_and_open_gates(self):
         report = sample_report()

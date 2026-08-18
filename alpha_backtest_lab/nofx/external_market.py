@@ -191,11 +191,25 @@ class ExternalPriceAudit:
         start: datetime,
         end: datetime,
         thresholds: PriceAuditThresholds | None = None,
+        source: str = "hyperliquid-mainnet",
+        timeframe: str = "15m",
+        external_coverage_scope: str = "window",
     ) -> None:
         self.start = _require_utc(start, "start")
         self.end = _require_utc(end, "end")
         if self.end <= self.start:
             raise ValueError("end must be after start")
+        if not source.strip():
+            raise ValueError("source must be non-empty")
+        if timeframe not in {"5m", "15m"}:
+            raise ValueError("external audit timeframe must be 5m or 15m")
+        if external_coverage_scope not in {"window", "internal-span", "observed"}:
+            raise ValueError(
+                "external_coverage_scope must be window, internal-span, or observed"
+            )
+        self.source = source.strip()
+        self.timeframe = timeframe
+        self.external_coverage_scope = external_coverage_scope
         self.thresholds = thresholds or PriceAuditThresholds()
         self.external: dict[str, dict[datetime, ExternalCandle]] = {}
         for raw_symbol, candles in external_by_symbol.items():
@@ -220,7 +234,7 @@ class ExternalPriceAudit:
         self._largest_close: list[dict[str, Any]] = []
 
     def consume(self, candle: Candle) -> None:
-        if candle.timeframe != "15m" or candle.is_current:
+        if candle.timeframe != self.timeframe or candle.is_current:
             return
         symbol = candle.symbol.upper()
         audit = self._audits.get(symbol)
@@ -283,32 +297,35 @@ class ExternalPriceAudit:
         }
         gate_failures: list[str] = []
         for symbol, result in by_symbol.items():
+            symbol_failures: list[str] = []
             if result["matched_candles"] < self.thresholds.minimum_matched_candles:
-                gate_failures.append(
+                symbol_failures.append(
                     f"{symbol}: matched_candles {result['matched_candles']} < "
                     f"{self.thresholds.minimum_matched_candles}"
                 )
             if result["internal_match_ratio"] < self.thresholds.minimum_internal_match_ratio:
-                gate_failures.append(
+                symbol_failures.append(
                     f"{symbol}: internal_match_ratio {result['internal_match_ratio']:.6f} < "
                     f"{self.thresholds.minimum_internal_match_ratio:.6f}"
                 )
             if result["external_match_ratio"] < self.thresholds.minimum_external_match_ratio:
-                gate_failures.append(
+                symbol_failures.append(
                     f"{symbol}: external_match_ratio {result['external_match_ratio']:.6f} < "
                     f"{self.thresholds.minimum_external_match_ratio:.6f}"
                 )
             close = result["price_deviation_bps"]["close"]
             if close["p95"] is None or close["p95"] > self.thresholds.maximum_close_p95_bps:
-                gate_failures.append(
+                symbol_failures.append(
                     f"{symbol}: close_p95_bps {close['p95']} > "
                     f"{self.thresholds.maximum_close_p95_bps}"
                 )
             if close["max"] is None or close["max"] > self.thresholds.maximum_close_bps:
-                gate_failures.append(
+                symbol_failures.append(
                     f"{symbol}: close_max_bps {close['max']} > "
                     f"{self.thresholds.maximum_close_bps}"
                 )
+            result["gate"] = {"passed": not symbol_failures, "failures": symbol_failures}
+            gate_failures.extend(symbol_failures)
         prompt_parse_ratio = (
             _ratio(int(requests_parsed), requests_seen)
             if requests_seen is not None
@@ -330,9 +347,10 @@ class ExternalPriceAudit:
             reverse=True,
         )[:20]
         return {
-            "source": "hyperliquid-mainnet",
-            "interval": "15m",
+            "source": self.source,
+            "interval": self.timeframe,
             "window": {"start": self.start.isoformat(), "end": self.end.isoformat()},
+            "external_coverage_scope": self.external_coverage_scope,
             "supported_symbols": sorted(self.external),
             "unsupported_symbols": sorted({symbol.upper() for symbol in unsupported_symbols}),
             "unsupported_internal_candles": self.unsupported_internal_candles,
@@ -353,10 +371,17 @@ class ExternalPriceAudit:
         external = self.external[symbol]
         internal_keys = set(audit.internal)
         external_keys = set(external)
+        external_window_candles = len(external_keys)
+        if self.external_coverage_scope == "internal-span" and internal_keys:
+            first, last = min(internal_keys), max(internal_keys)
+            external_keys = {timestamp for timestamp in external_keys if first <= timestamp <= last}
+        elif self.external_coverage_scope == "observed":
+            external_keys &= internal_keys
         matched = internal_keys & external_keys
         return {
             "internal_candles": len(internal_keys),
             "external_candles": len(external_keys),
+            "external_window_candles": external_window_candles,
             "matched_candles": len(matched),
             "missing_external": len(internal_keys - external_keys),
             "missing_internal": len(external_keys - internal_keys),
@@ -471,6 +496,7 @@ def _combine_symbol_reports(by_symbol: dict[str, dict[str, Any]]) -> dict[str, A
     keys = (
         "internal_candles",
         "external_candles",
+        "external_window_candles",
         "matched_candles",
         "missing_external",
         "missing_internal",
