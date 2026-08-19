@@ -41,22 +41,39 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 
 将 `ai500` 和报告路径替换为 `Nexus` / `reports/vergex/nexus-walkforward.json` 即可检查 Nexus。preflight 校验数据库身份、冻结版本、OOS 边界、模型、缓存和预算，不发网络请求。
 
-## 单批与比较
+## 代码冻结 OOS 回测
+
+代码策略使用独立入口，不加载 LLM 配置、不发网络请求，报告中只包含 `code` 账户：
+
+```bash
+.venv/bin/python scripts/run_vergex_code_backtest.py \
+  --db alpha_backtest_lab.sqlite \
+  --agent Nexus \
+  --walkforward-report reports/vergex/nexus-walkforward.json \
+  --max-decisions 40 \
+  --output reports/vergex/nexus-code-only-40.json
+```
+
+省略 `--max-decisions` 即运行完整冻结 OOS。要与 LLM 报告比较时，两边必须使用相同的
+`--max-decisions`；代码全量 OOS 与 LLM 前 40 次决策不能直接择优。
+
+## LLM 单批回测
 
 ```bash
 .venv/bin/python scripts/run_vergex_llm_backtest.py \
   --db alpha_backtest_lab.sqlite \
   --agent Nexus \
   --walkforward-report reports/vergex/nexus-walkforward.json \
-  --mode compare \
   --max-decisions 10 \
   --max-provider-calls 10 \
   --cache /tmp/vergex_nexus_llm.sqlite \
   --execute-llm \
-  --output reports/vergex/nexus-llm-compare.json
+  --output reports/vergex/nexus-llm-only-10.json
 ```
 
-`compare` 在同一时间线、账户、费用、滑点和冻结代码配置上同时推进 code/LLM。模型只选择方向和动作；数量、ATR 止损、目标和 0.5% 风险预算由代码确定。重新运行相同参数会优先使用缓存。
+该入口只推进 `llm` 账户。模型选择方向和动作；数量、ATR 止损、目标和 0.5% 风险预算
+由确定性风控代码约束。重新运行相同参数会优先使用缓存。`--mode` 参数已移除，避免
+一次运行同时生成代码和 LLM 结果。
 
 ## 两阶段运行
 
@@ -72,11 +89,29 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 
 第一阶段最多 10 次 HTTP 尝试。只有模型身份、10/10 完成、schema 有效率至少 98%、无长度截断、实际平均输入不超过 10,000 token 且遥测完整时，才进入第二阶段。第二阶段重放前 10 条缓存并最多新增 30 次 HTTP 尝试；重试也消耗预算。失败后停止，不自动增加预算。
 
+两个阶段生成的都是 LLM-only 报告，不执行代码策略。早于本次拆分生成的历史
+`reports/vergex_llm_stages` 报告包含混合模式元数据，只保留为研发证据，不能输入新的比较器。
+
 输出文件：
 
 - `reports/vergex_llm_stages/<agent>/stage1_schema.json`
 - `reports/vergex_llm_stages/<agent>/stage2_behavior.json`
 - `reports/vergex_llm_stages/<agent>/manifest.json`
+
+## 独立比较与择优
+
+代码和 LLM 都完成后，再离线比较两份报告：
+
+```bash
+.venv/bin/python scripts/compare_vergex_reports.py \
+  --code-report reports/vergex/nexus-code-only-40.json \
+  --llm-report reports/vergex_llm_stages/nexus/stage2_behavior.json \
+  --output reports/vergex/nexus-code-llm-comparison-40.json
+```
+
+比较器不运行策略、不调用模型，只读取小型 JSON 报告。它会拒绝旧的混合报告，以及代理、
+数据库 SHA、冻结版本、OOS 边界、决策数、账户配置或时间线 SHA 不一致的报告。只有各自
+部署 gate 已通过的候选才参与收益择优；都未通过时 `winner` 为 `null`，系统保持研究模式。
 
 ## 部署 gate
 

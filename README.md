@@ -36,7 +36,7 @@ nofx 是本机 AI 交易系统，路径为 `~/nofx/nofx`，策略 JSON 文件位
 - NOFX OOS 15m prompt 行情与 Hyperliquid 的有界、流式价格一致性审计。
 - Vergex ai500/Nexus 多版本 parser、组合模拟账户、代码策略及 4 折 walk-forward。
 - Vergex 冻结 OOS 独立重放、prompt 原生数据硬门禁，以及不回填行情的可选外部差异诊断。
-- Vergex Ollama Cloud 原生工具调用、紧凑账户/行情 prompt 和 10+30 分阶段代码/LLM 对比。
+- Vergex Ollama Cloud 原生工具调用、紧凑账户/行情 prompt，以及相互独立的代码和 10+30 分阶段 LLM 回测。
 
 暂未实现：
 
@@ -103,13 +103,32 @@ Vergex 的详细开发记录、当前 gate 结论和可复现命令见
   --preflight
 ```
 
-真实 LLM 分阶段 gate（最多先 10 次，通过后额外 30 次）：
+冻结 OOS 代码回测（不读取 LLM 配置）：
+
+```bash
+.venv/bin/python scripts/run_vergex_code_backtest.py \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --max-decisions 40 \
+  --output reports/vergex/ai500-code-only-40.json
+```
+
+真实 LLM-only 分阶段 gate（最多先 10 次，通过后额外 30 次）：
 
 ```bash
 .venv/bin/python scripts/run_vergex_llm_staged.py \
   --agent ai500 \
   --walkforward-report reports/vergex/ai500-walkforward.json \
   --execute-llm
+```
+
+两份报告同窗时再执行离线比较：
+
+```bash
+.venv/bin/python scripts/compare_vergex_reports.py \
+  --code-report reports/vergex/ai500-code-only-40.json \
+  --llm-report reports/vergex_llm_stages/ai500/stage2_behavior.json \
+  --output reports/vergex/ai500-code-llm-comparison-40.json
 ```
 
 ## 接口约定

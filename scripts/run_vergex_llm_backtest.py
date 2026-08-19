@@ -27,11 +27,20 @@ from alpha_backtest_lab.vergex.external_market import (
     validate_external_audit_report,
     verified_external_symbols,
 )
+from alpha_backtest_lab.vergex.frozen import (
+    FrozenReportError,
+    load_frozen_walkforward_report,
+)
+from alpha_backtest_lab.vergex.gates import (
+    MARKET_DATA_POLICY,
+    evaluate_candidate_gate,
+    single_candidate_selection,
+)
 from alpha_backtest_lab.vergex.llm import VergexLlmConfig, VergexLlmPolicy
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
 from alpha_backtest_lab.vergex.strategy import Ai500StrategyConfig, NexusStrategyConfig
-from alpha_backtest_lab.vergex.walkforward import account_config, make_policy
+from alpha_backtest_lab.vergex.walkforward import account_config
 
 
 T = TypeVar("T")
@@ -39,13 +48,12 @@ T = TypeVar("T")
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run Vergex LLM or code/LLM comparison on a frozen walk-forward OOS window."
+        description="Run a Vergex LLM-only counterfactual on a frozen walk-forward OOS window."
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
-    parser.add_argument("--mode", choices=("llm", "compare"), default="compare")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int, default=10)
     parser.add_argument("--max-provider-calls", type=int, default=10)
@@ -71,7 +79,12 @@ def main() -> int:
     _validate_args(args)
     _require_ollama_config()
     source = VergexRequestSource(args.db, agent_name=args.agent, batch_size=args.batch_size)
-    frozen = _load_frozen_report(Path(args.walkforward_report), source, args.agent)
+    try:
+        frozen = load_frozen_walkforward_report(
+            args.walkforward_report, source=source, agent=args.agent
+        )
+    except FrozenReportError as exc:
+        raise SystemExit(str(exc)) from exc
     profile = get_agent_profile(args.agent)
     external_audit = (
         _load_external_audit(
@@ -121,11 +134,7 @@ def main() -> int:
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
             "prompt_data_gate": frozen["data_gate"],
-            "market_data_policy": {
-                "mode": "captured_prompt_only",
-                "external_backfill": False,
-                "external_audit_required": False,
-            },
+            "market_data_policy": dict(MARKET_DATA_POLICY),
             "external_audit": {
                 "path": args.external_audit,
                 "provided": external_audit is not None,
@@ -159,8 +168,6 @@ def main() -> int:
         ),
     )
     policies = {"llm": llm_policy}
-    if args.mode == "compare":
-        policies["code"] = make_policy(profile, strategy)
     requests = _with_progress(
         source.iter_requests(
             start=str(frozen["split"]["oos_start"]),
@@ -182,12 +189,14 @@ def main() -> int:
         cache.close()
     _enforce_cache_limit(cache_path, args.max_cache_mib)
     body = result.to_dict(args.include_equity_curve)
-    selection = _selection(
-        body["accounts"],
-        body["policies"],
+    gate = evaluate_candidate_gate(
+        candidate="llm",
+        account=body["accounts"]["llm"],
+        policy=body["policies"]["llm"],
         prompt_data_gate=frozen["data_gate"],
         external_audit=external_audit,
     )
+    selection = single_candidate_selection("llm", gate)
     report = {
         "schema_version": 1,
         "run": {
@@ -195,7 +204,7 @@ def main() -> int:
             "git_commit": _git_commit(),
             "git_dirty": _git_dirty(),
             "agent": args.agent,
-            "mode": args.mode,
+            "mode": "llm",
             "provider": provider.name,
             "model": provider.model,
             "model_identity_gate": model_gate,
@@ -228,128 +237,12 @@ def main() -> int:
     return 0
 
 
-def _load_frozen_report(
-    path: Path, source: VergexRequestSource, agent: str
-) -> dict[str, Any]:
-    report = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(report, dict) or report.get("schema_version") != 1:
-        raise SystemExit("unsupported walk-forward report")
-    if report.get("run", {}).get("agent") != agent:
-        raise SystemExit("walk-forward report agent does not match --agent")
-    identity = source.database_identity()["metadata_sha256"]
-    if report.get("run", {}).get("database_metadata_sha256") != identity:
-        raise SystemExit("walk-forward report database identity does not match --db")
-    if not report.get("versions") or not report.get("final_config"):
-        raise SystemExit("walk-forward report is missing frozen versions or final config")
-    data_gate = report.get("data_gate")
-    if not isinstance(data_gate, dict) or not isinstance(data_gate.get("passed"), bool):
-        raise SystemExit("walk-forward report is missing a valid prompt data gate")
-    checks = data_gate.get("checks")
-    required_checks = {"requests_present", "parse_ratio"}
-    if (
-        not isinstance(checks, dict)
-        or not required_checks.issubset(checks)
-        or data_gate["passed"] is not all(value is True for value in checks.values())
-    ):
-        raise SystemExit("walk-forward report prompt data gate is inconsistent")
-    return report
-
-
 def _strategy_config(agent: str, parameters: dict[str, Any]):
     return (
         Ai500StrategyConfig(**parameters)
         if agent == "ai500"
         else NexusStrategyConfig(**parameters)
     )
-
-
-def _selection(
-    accounts: dict[str, dict[str, Any]],
-    policies: dict[str, dict[str, Any]],
-    *,
-    prompt_data_gate: dict[str, Any] | None = None,
-    external_audit: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    gates: dict[str, dict[str, Any]] = {}
-    prompt_data_passed = bool(
-        prompt_data_gate and prompt_data_gate.get("passed") is True
-    )
-    verified_symbols = verified_external_symbols(external_audit)
-    external_report_usable = bool(
-        external_audit
-        and external_audit.get("gate", {}).get(
-            "integrity_passed", external_audit.get("gate", {}).get("passed")
-        )
-    )
-    for name, account in accounts.items():
-        metrics = account["metrics"]
-        profit_factor = metrics.get("profit_factor")
-        trades = account.get("trades")
-        traded_symbols = sorted(
-            {
-                str(trade.get("symbol")).upper()
-                for trade in trades
-                if isinstance(trade, dict) and trade.get("symbol")
-            }
-        ) if isinstance(trades, list) else []
-        missing_symbols = sorted(set(traded_symbols) - verified_symbols)
-        external_diagnostic = {
-            "required_for_gate": False,
-            "provided": external_audit is not None,
-            "report_usable": external_report_usable,
-            "report_all_symbols_passed": bool(
-                external_audit and external_audit.get("gate", {}).get("passed")
-            ),
-            "traded_symbols": traded_symbols,
-            "verified_symbols": sorted(verified_symbols),
-            "missing_symbols": missing_symbols,
-        }
-        market_gate = {
-            "passed": prompt_data_passed,
-            "mode": "captured_prompt_only",
-            "external_backfill": False,
-            "missing_data_policy": "leave_missing_and_skip_unavailable_signals",
-            "data_gate": prompt_data_gate,
-        }
-        checks = {
-            "minimum_trades": int(metrics["trade_count"]) >= 30,
-            "positive_return": float(metrics["total_return_pct"]) > 0,
-            "profit_factor": (
-                profit_factor is None and float(metrics["net_pnl"]) > 0
-            )
-            or (profit_factor is not None and float(profit_factor) >= 1.1),
-            "max_drawdown": float(metrics["max_drawdown_pct"]) <= 10,
-            "cost_2x_positive": float(metrics["stress_2x_cost_return_pct"]) > 0,
-            "prompt_market_data": market_gate["passed"],
-        }
-        if name == "llm":
-            stats = policies[name]
-            valid = int(stats.get("valid_responses", 0))
-            decisions = int(stats.get("decision_requests", 0))
-            checks["llm_validity"] = valid / decisions >= 0.98 if decisions else False
-        gates[name] = {
-            "passed": all(checks.values()),
-            "checks": checks,
-            "market_data": market_gate,
-            "external_market_diagnostic": external_diagnostic,
-        }
-    eligible = [name for name, gate in gates.items() if gate["passed"]]
-    winner = (
-        max(eligible, key=lambda name: float(accounts[name]["metrics"]["total_return_pct"]))
-        if eligible
-        else None
-    )
-    return {
-        "winner": winner,
-        "gates": gates,
-        "deployment_allowed": winner is not None,
-        "market_data_policy": {
-            "mode": "captured_prompt_only",
-            "external_backfill": False,
-            "external_audit_required": False,
-        },
-        "action": "eligible_for_paper_trading" if winner else "remain_in_research_mode",
-    }
 
 
 def _load_external_audit(

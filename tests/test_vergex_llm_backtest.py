@@ -1,11 +1,31 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import unittest
 
-from scripts.run_vergex_llm_backtest import _model_identity_gate, _selection
+from alpha_backtest_lab.vergex.gates import (
+    evaluate_candidate_gate,
+    single_candidate_selection,
+)
+from scripts.run_vergex_llm_backtest import _model_identity_gate, build_parser
 
 
 class VergexLlmBacktestTest(unittest.TestCase):
+    def test_llm_runner_has_no_compare_mode(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(
+                    [
+                        "--agent",
+                        "ai500",
+                        "--walkforward-report",
+                        "frozen.json",
+                        "--mode",
+                        "compare",
+                    ]
+                )
+
     def test_model_gate_allows_only_deepseek_v4_flash_family(self):
         self.assertTrue(_model_identity_gate("deepseek-v4-flash:cloud")["passed"])
         self.assertTrue(_model_identity_gate("deepseek-v4-flash")["passed"])
@@ -32,10 +52,16 @@ class VergexLlmBacktestTest(unittest.TestCase):
             }
         }
 
-        selection = _selection(accounts, policies)
+        gate = evaluate_candidate_gate(
+            candidate="llm",
+            account=accounts["llm"],
+            policy=policies["llm"],
+            prompt_data_gate={"passed": False},
+        )
+        selection = single_candidate_selection("llm", gate)
 
-        self.assertFalse(selection["gates"]["llm"]["checks"]["llm_validity"])
-        self.assertFalse(selection["gates"]["llm"]["checks"]["prompt_market_data"])
+        self.assertFalse(selection["gate"]["checks"]["llm_validity"])
+        self.assertFalse(selection["gate"]["checks"]["prompt_market_data"])
         self.assertFalse(selection["deployment_allowed"])
 
     def test_positive_no_loss_sample_passes_pf_but_not_trade_gate(self):
@@ -53,12 +79,13 @@ class VergexLlmBacktestTest(unittest.TestCase):
             }
         }
 
-        gate = _selection(
-            accounts,
-            {"code": {}},
+        gate = evaluate_candidate_gate(
+            candidate="code",
+            account=accounts["code"],
+            policy={},
             prompt_data_gate=prompt_data_gate(),
             external_audit=external_audit(),
-        )["gates"]["code"]
+        )
 
         self.assertTrue(gate["checks"]["profit_factor"])
         self.assertFalse(gate["checks"]["minimum_trades"])
@@ -79,13 +106,23 @@ class VergexLlmBacktestTest(unittest.TestCase):
             }
         }
 
-        blocked = _selection(accounts, {"code": {}})
-        allowed = _selection(
-            accounts, {"code": {}}, prompt_data_gate=prompt_data_gate()
+        blocked_gate = evaluate_candidate_gate(
+            candidate="code",
+            account=accounts["code"],
+            policy={},
+            prompt_data_gate={"passed": False},
         )
+        allowed_gate = evaluate_candidate_gate(
+            candidate="code",
+            account=accounts["code"],
+            policy={},
+            prompt_data_gate=prompt_data_gate(),
+        )
+        blocked = single_candidate_selection("code", blocked_gate)
+        allowed = single_candidate_selection("code", allowed_gate)
 
         self.assertFalse(blocked["deployment_allowed"])
-        self.assertFalse(blocked["gates"]["code"]["checks"]["prompt_market_data"])
+        self.assertFalse(blocked["gate"]["checks"]["prompt_market_data"])
         self.assertTrue(allowed["deployment_allowed"])
         self.assertFalse(allowed["market_data_policy"]["external_audit_required"])
 
@@ -104,12 +141,13 @@ class VergexLlmBacktestTest(unittest.TestCase):
             }
         }
 
-        gate = _selection(
-            accounts,
-            {"code": {}},
+        gate = evaluate_candidate_gate(
+            candidate="code",
+            account=accounts["code"],
+            policy={},
             prompt_data_gate=prompt_data_gate(),
             external_audit=external_audit(),
-        )["gates"]["code"]
+        )
 
         self.assertTrue(gate["passed"])
         self.assertFalse(gate["market_data"]["external_backfill"])
@@ -134,12 +172,13 @@ class VergexLlmBacktestTest(unittest.TestCase):
         report = external_audit()
         report["gate"] = {"passed": False, "integrity_passed": True}
 
-        gate = _selection(
-            accounts,
-            {"code": {}},
+        gate = evaluate_candidate_gate(
+            candidate="code",
+            account=accounts["code"],
+            policy={},
             prompt_data_gate=prompt_data_gate(),
             external_audit=report,
-        )["gates"]["code"]
+        )
 
         self.assertTrue(gate["passed"])
         self.assertFalse(

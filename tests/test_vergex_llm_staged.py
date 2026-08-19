@@ -35,6 +35,7 @@ class VergexLlmStagedTest(unittest.TestCase):
 
         self.assertEqual("Nexus", command[command.index("--agent") + 1])
         self.assertEqual("nexus.json", command[command.index("--walkforward-report") + 1])
+        self.assertNotIn("--mode", command)
         self.assertEqual("10", command[command.index("--max-provider-calls") + 1])
         self.assertEqual("external.json", command[command.index("--external-audit") + 1])
 

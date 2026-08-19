@@ -126,13 +126,17 @@ Nexus 样本特征：
 | `alpha_backtest_lab/vergex/llm.py` | Ollama Cloud 工具调用、thinking 策略、缓存键和调用遥测 |
 | `alpha_backtest_lab/vergex/walkforward.py` | 训练/验证/OOS 冻结、参数选择和压力场景 |
 | `alpha_backtest_lab/vergex/external_market.py` | 可选外部行情映射及逐笔差异诊断；不得回填策略数据 |
-| `alpha_backtest_lab/vergex/comparison.py` | AI500/Nexus、代码/LLM、基础/压力场景同口径比较 |
+| `alpha_backtest_lab/vergex/frozen.py` | 代码和 LLM 入口共享的冻结报告、数据库身份及 prompt 数据 gate 校验 |
+| `alpha_backtest_lab/vergex/gates.py` | 单候选部署 gate；代码和 LLM 分别判定，外部行情只作诊断 |
+| `scripts/compare_vergex_reports.py` | 对两份独立同窗报告执行严格可比性校验和离线择优 |
 
 新增 CLI：
 
 - `scripts/audit_vergex_data.py`
 - `scripts/run_vergex_counterfactual.py`
 - `scripts/run_vergex_walkforward.py`
+- `scripts/run_vergex_code_backtest.py`
+- `scripts/run_vergex_llm_backtest.py`
 - `scripts/run_vergex_llm_staged.py`
 - `scripts/audit_vergex_external_market.py`
 - `scripts/compare_vergex_reports.py`
@@ -453,7 +457,8 @@ Vergex 使用第三方聚合行情，底层可能来自多个交易所，无法�
 
 ### 阶段 7：比较、审查与交付
 
-- 生成 AI500/Nexus × 代码/LLM × 成本场景比较报告及机器可读 manifest。
+- 代码和 LLM 使用独立 runner 生成单候选报告；禁止在 LLM runner 中同时执行代码策略。
+- 独立比较器先验证同代理、同数据库、同冻结 OOS、同决策数、同账户配置和同时间线，再生成比较报告及机器可读 manifest。
 - 完成内部静态检查后交付 Claude Opus 4.6 独立审查，重点检查撮合时序、账户会计、LLM 状态注入、缓存和成本预算；审查意见及处置结果写入交付报告。
 - 修复阻断项，完整测试通过后更新文档并提交可复现版本。
 
@@ -497,6 +502,12 @@ Vergex 使用第三方聚合行情，底层可能来自多个交易所，无法�
   --walkforward-report reports/vergex/ai500-walkforward.json --batch-size 4 \
   --output reports/vergex/ai500-oos-replay.json
 
+.venv/bin/python scripts/run_vergex_code_backtest.py \
+  --db alpha_backtest_lab.sqlite --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --max-decisions 40 \
+  --output reports/vergex/ai500-code-only-40.json
+
 .venv/bin/python scripts/run_vergex_llm_backtest.py \
   --db alpha_backtest_lab.sqlite --agent ai500 \
   --walkforward-report reports/vergex/ai500-walkforward.json --preflight
@@ -504,9 +515,15 @@ Vergex 使用第三方聚合行情，底层可能来自多个交易所，无法�
 .venv/bin/python scripts/run_vergex_llm_staged.py \
   --db alpha_backtest_lab.sqlite --agent ai500 \
   --walkforward-report reports/vergex/ai500-walkforward.json --execute-llm
+
+.venv/bin/python scripts/compare_vergex_reports.py \
+  --code-report reports/vergex/ai500-code-only-40.json \
+  --llm-report reports/vergex_llm_stages/ai500/stage2_behavior.json \
+  --output reports/vergex/ai500-code-llm-comparison-40.json
 ```
 
-Nexus 的 LLM 阶段使用同样命令并替换 `--agent Nexus`。命令不得默认启用网络，不得默认扩大请求数。
+Nexus 使用同样命令并替换 `--agent Nexus`。比较输入必须有相同的决策上限和时间线；
+历史混合模式报告不兼容。命令不得默认启用网络，不得默认扩大请求数。
 
 ## 16. 最终交付物
 

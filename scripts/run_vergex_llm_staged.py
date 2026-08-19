@@ -215,8 +215,6 @@ def _build_batch_command(
         args.agent,
         "--walkforward-report",
         args.walkforward_report,
-        "--mode",
-        "compare",
         "--batch-size",
         "4",
         "--max-decisions",
