@@ -341,6 +341,7 @@ class OllamaCloudProvider(OpenAICompatibleProvider):
 class ReplayCache:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         try:
             os.chmod(self.path, 0o600)

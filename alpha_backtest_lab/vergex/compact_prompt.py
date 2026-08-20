@@ -50,6 +50,9 @@ class VergexCompactPromptBuilder:
         profile: AgentProfile,
     ) -> str:
         payload = self.payload(snapshot, account, market, profile)
+        return self.render_payload(payload)
+
+    def render_payload(self, payload: dict[str, Any]) -> str:
         compact = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
         rendered = (
             "The JSON below is the complete authoritative counterfactual state. "

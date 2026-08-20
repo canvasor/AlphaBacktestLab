@@ -40,7 +40,11 @@ def evaluate_candidate_gate(
     }
     if candidate == "llm":
         valid = int(policy.get("valid_responses", 0))
-        decisions = int(policy.get("decision_requests", 0))
+        decisions = int(
+            policy.get(
+                "provider_eligible_decisions", policy.get("decision_requests", 0)
+            )
+        )
         checks["llm_validity"] = valid / decisions >= 0.98 if decisions else False
 
     trades = account.get("trades")

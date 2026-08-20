@@ -34,16 +34,27 @@ from .models import AgentProfile, VergexSnapshot
 
 
 VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v2"
+VERGEX_LLM_STRATEGY_V1 = "vergex-llm-strategy-v1"
+VERGEX_LLM_STRATEGY_V2 = "vergex-llm-strategy-v2"
+VERGEX_LLM_STRATEGY_VERSIONS = (
+    VERGEX_LLM_STRATEGY_V1,
+    VERGEX_LLM_STRATEGY_V2,
+)
 
 
 @dataclass(frozen=True)
 class VergexLlmConfig:
+    strategy_version: str = VERGEX_LLM_STRATEGY_V1
     atr_stop_multiple: float = 1.0
     reward_risk: float = 2.0
     risk_fraction: float = 0.005
     risk_sizing_buffer: float = 0.95
     max_notional_fraction: float = 0.5
     max_actions_per_decision: int = 3
+
+    def __post_init__(self) -> None:
+        if self.strategy_version not in VERGEX_LLM_STRATEGY_VERSIONS:
+            raise ValueError(f"unsupported Vergex LLM strategy: {self.strategy_version}")
 
 
 class VergexLlmPolicy:
@@ -89,8 +100,22 @@ class VergexLlmPolicy:
     ) -> tuple[VergexAction, ...]:
         self._counters["decision_requests"] += 1
         try:
-            system_prompt = compact_system_prompt(self.profile)
-            user_prompt = self.prompt_builder.render(snapshot, account, market, self.profile)
+            payload = self.prompt_builder.payload(
+                snapshot, account, market, self.profile
+            )
+            if (
+                self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V2
+                and not account.positions
+                and not account.pending_orders
+                and not _v2_market_ready(payload, self.profile)
+            ):
+                self._counters["warmup_skips"] += 1
+                return ()
+            self._counters["provider_eligible_decisions"] += 1
+            system_prompt = compact_system_prompt(
+                self.profile, self.config_value.strategy_version
+            )
+            user_prompt = self.prompt_builder.render_payload(payload)
             tools = action_tools(self.profile)
             estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
             self._counters["estimated_prompt_tokens_total"] += estimated
@@ -190,7 +215,7 @@ class VergexLlmPolicy:
             return ()
 
     def stats(self) -> dict[str, Any]:
-        decisions = self._counters["decision_requests"]
+        provider_eligible = self._counters["provider_eligible_decisions"]
         result: dict[str, Any] = {
             **dict(self._counters),
             "provider": self.provider.name,
@@ -205,18 +230,22 @@ class VergexLlmPolicy:
             "compact_prompt": self.prompt_builder.stats(),
             "risk_management": "deterministic_account_atr",
         }
-        if decisions:
+        if provider_eligible:
             result["average_estimated_prompt_tokens"] = round(
-                self._counters["estimated_prompt_tokens_total"] / decisions, 2
+                self._counters["estimated_prompt_tokens_total"] / provider_eligible,
+                2,
             )
             result["average_prompt_chars"] = round(
-                self._counters["prompt_chars_total"] / decisions, 2
+                self._counters["prompt_chars_total"] / provider_eligible, 2
             )
         return result
 
     def config(self) -> dict[str, Any]:
         return {
             "prompt_version": COMPACT_PROMPT_VERSION,
+            "strategy_version": self.config_value.strategy_version,
+            "no_call_warmup": self.config_value.strategy_version
+            == VERGEX_LLM_STRATEGY_V2,
             "tool_protocol_version": VERGEX_LLM_PROTOCOL_VERSION,
             "atr_stop_multiple": self.config_value.atr_stop_multiple,
             "reward_risk": self.config_value.reward_risk,
@@ -236,7 +265,14 @@ class VergexLlmPolicy:
             )
 
 
-def compact_system_prompt(profile: AgentProfile) -> str:
+def compact_system_prompt(
+    profile: AgentProfile,
+    strategy_version: str = VERGEX_LLM_STRATEGY_V1,
+) -> str:
+    if strategy_version not in VERGEX_LLM_STRATEGY_VERSIONS:
+        raise ValueError(f"unsupported Vergex LLM strategy: {strategy_version}")
+    if strategy_version == VERGEX_LLM_STRATEGY_V2:
+        return _v2_system_prompt(profile)
     strategy = (
         "Trade exhaustion reversals only when at least two independent signals agree across "
         "15m, 1h and 4h: RSI extreme/reversal, high-volume rejection wick, Bollinger re-entry, "
@@ -255,6 +291,64 @@ def compact_system_prompt(profile: AgentProfile) -> str:
         "Position size, stop and target are set by deterministic risk controls after your decision. "
         "Return tool calls only and never invent symbols, position ids or order ids."
     )
+
+
+def _v2_system_prompt(profile: AgentProfile) -> str:
+    if profile.agent_name == "ai500":
+        strategy = (
+            "Use a symmetric regime-first trend policy, applying identical mirrored rules to longs "
+            "and shorts. An entry is eligible only when 15m, 1h and 4h `tf` objects are all present "
+            "with EMA20, EMA50, EMA slope, MACD and RSI. For a long, require both 4h and 1h closes "
+            "above EMA20, EMA20 above EMA50, positive 1h EMA slope, then require 15m close above "
+            "EMA20, positive MACD and RSI from 45 through 70. For a short, mirror every comparison: "
+            "both higher-timeframe closes below EMA20, EMA20 below EMA50, negative 1h EMA slope, "
+            "then 15m close below EMA20, negative MACD and RSI from 30 through 55. Treat missing, "
+            "borderline or conflicting evidence as no entry. Use score, funding, open interest and "
+            "netflow only as tie-breakers after the complete price-trend setup passes; never let them "
+            "override it. Do not trade exhaustion reversals or counter-trend mean reversion."
+        )
+    else:
+        strategy = (
+            "Use a long-only regime-first trend policy. An entry is eligible only when 5m, 15m and "
+            "1h `tf` objects are all present with EMA20, EMA50, EMA slope, MACD and RSI. Require the "
+            "1h and 15m closes above EMA20, EMA20 above EMA50 and positive EMA slope, followed by a "
+            "5m close above EMA20 with positive MACD and RSI from 45 through 70. Treat missing, "
+            "borderline or conflicting evidence as no entry. Never open short or counter-trend."
+        )
+    return (
+        "You are a Vergex counterfactual trading policy evaluated on development or frozen unseen "
+        "data. The user JSON is authoritative for time, simulated account, positions, orders and "
+        "market. Use only eligible symbols and completed-candle indicators. "
+        f"{strategy} "
+        "If any position or pending order is displayed, do not open another position. Hold an "
+        "existing position while its 1h regime still agrees with its side; close it only after the "
+        "1h close crosses EMA20 against the side or the required 1h indicators become unavailable. "
+        "When only a pending order is displayed, call watch and wait for execution or expiry. When "
+        "flat with no pending order, rank all eligible symbols and open at most one strongest "
+        "complete setup; otherwise call watch for one displayed eligible symbol. Return exactly one "
+        "tool call. Position size, stop and target are set by deterministic risk controls after your "
+        "decision. Never invent symbols, position ids or order ids."
+    )
+
+
+def _v2_market_ready(payload: dict[str, Any], profile: AgentProfile) -> bool:
+    required_fields = ("ema20", "ema50", "ema_slope_pct", "macd", "rsi14")
+    symbols = payload.get("symbols", {})
+    if not isinstance(symbols, dict):
+        return False
+    for value in symbols.values():
+        if not isinstance(value, dict) or value.get("eligible") is not True:
+            continue
+        frames = value.get("tf")
+        if not isinstance(frames, dict):
+            continue
+        if all(
+            isinstance(frames.get(timeframe), dict)
+            and all(frames[timeframe].get(field) is not None for field in required_fields)
+            for timeframe in profile.required_timeframes
+        ):
+            return True
+    return False
 
 
 def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:

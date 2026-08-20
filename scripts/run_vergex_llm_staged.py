@@ -32,6 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-output-tokens", type=int, default=1024)
     parser.add_argument("--max-estimated-prompt-tokens", type=int, default=10_000)
     parser.add_argument("--llm-thinking-mode", choices=("disabled", "enabled"), default="disabled")
+    parser.add_argument(
+        "--llm-strategy-version",
+        choices=("vergex-llm-strategy-v1", "vergex-llm-strategy-v2"),
+        default="vergex-llm-strategy-v1",
+    )
     parser.add_argument("--execute-llm", action="store_true")
     return parser
 
@@ -125,7 +130,10 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
     evaluated = valid + invalid
     expected = int(report["run"].get("max_decisions") or 0)
     decision_requests = int(policy.get("decision_requests", 0))
-    validity = valid / expected if expected else 0.0
+    provider_eligible = int(
+        policy.get("provider_eligible_decisions", decision_requests)
+    )
+    validity = valid / provider_eligible if provider_eligible else 0.0
     usage = policy.get("usage", {})
     prompt_tokens = int(usage.get("prompt_tokens", 0))
     completion_tokens = int(usage.get("completion_tokens", 0))
@@ -138,14 +146,16 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
     checks = {
         "deepseek_model": bool(report["run"]["model_identity_gate"]["passed"]),
         "completed_decisions": (
-            expected > 0 and decision_requests == expected and evaluated == expected
+            expected > 0
+            and decision_requests == expected
+            and evaluated == provider_eligible
         ),
         "validity_rate": validity >= 0.98,
         "no_recorded_errors": not policy.get("errors"),
         "complete_finish_reasons": (
             int(policy.get("finish_reason_stop", 0))
             + int(policy.get("finish_reason_length", 0))
-            == expected
+            == provider_eligible
         ),
         "no_length_truncation": int(policy.get("finish_reason_length", 0)) == 0,
         "estimated_prompt_tokens": 0 < maximum_estimated <= token_limit,
@@ -154,7 +164,7 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
             and 0 < average_prompt_tokens <= token_limit
         ),
         "positive_completion_tokens": completion_tokens > 0,
-        "complete_provider_telemetry": complete_responses == expected,
+        "complete_provider_telemetry": complete_responses == provider_eligible,
         "provider_budget_respected": int(policy.get("provider_calls", 0))
         <= int(report["run"]["max_provider_calls"]),
     }
@@ -168,6 +178,8 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
         "valid_responses": valid,
         "invalid_responses": invalid,
         "decision_requests": decision_requests,
+        "provider_eligible_decisions": provider_eligible,
+        "warmup_skips": int(policy.get("warmup_skips", 0)),
         "expected_decisions": expected,
         "validity_rate": round(validity, 6),
         "average_actual_prompt_tokens": (
@@ -227,6 +239,8 @@ def _build_batch_command(
         str(args.max_estimated_prompt_tokens),
         "--llm-thinking-mode",
         args.llm_thinking_mode,
+        "--llm-strategy-version",
+        args.llm_strategy_version,
         "--cache",
         str(cache),
         "--max-cache-mib",

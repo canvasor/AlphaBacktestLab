@@ -11,6 +11,7 @@ from alpha_backtest_lab.vergex.gates import (
 from scripts.run_vergex_llm_backtest import (
     _force_research_only_gate,
     _model_identity_gate,
+    _prompt_data_gate_for_window,
     _resolve_window,
     build_parser,
 )
@@ -27,6 +28,11 @@ class VergexLlmBacktestTest(unittest.TestCase):
         }
 
         research = _resolve_window(frozen, research_full_history=True)
+        development = _resolve_window(
+            frozen,
+            research_full_history=False,
+            research_development_only=True,
+        )
         oos = _resolve_window(frozen, research_full_history=False)
         gate = _force_research_only_gate(
             {"passed": True, "checks": {"positive_return": True}}
@@ -35,10 +41,54 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertEqual("full_history_research", research["kind"])
         self.assertEqual(frozen["split"]["development_start"], research["start"])
         self.assertFalse(research["deployment_eligible"])
+        self.assertEqual("development_research", development["kind"])
+        self.assertEqual(frozen["split"]["oos_start"], development["end"])
+        self.assertFalse(development["deployment_eligible"])
         self.assertEqual("frozen_oos", oos["kind"])
         self.assertFalse(gate["passed"])
         self.assertFalse(gate["checks"]["frozen_oos_window"])
         self.assertTrue(gate["diagnostic_checks_without_window_passed"])
+
+    def test_research_windows_are_mutually_exclusive(self):
+        parser = build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(
+                    [
+                        "--agent",
+                        "ai500",
+                        "--walkforward-report",
+                        "frozen.json",
+                        "--research-full-history",
+                        "--research-development-only",
+                    ]
+                )
+
+    def test_research_data_gate_uses_observed_window(self):
+        frozen = {"passed": True, "checks": {"requests_present": True}}
+        data = {
+            "versions": {
+                "selected": {"requests_seen": 100, "requests_accepted": 97},
+                "ignored": {"requests_seen": 100, "requests_accepted": 100},
+            }
+        }
+
+        research = _prompt_data_gate_for_window(
+            data,
+            frozen_versions=("selected",),
+            frozen_gate=frozen,
+            deployment_eligible=False,
+        )
+        oos = _prompt_data_gate_for_window(
+            data,
+            frozen_versions=("selected",),
+            frozen_gate=frozen,
+            deployment_eligible=True,
+        )
+
+        self.assertFalse(research["passed"])
+        self.assertEqual(0.97, research["parse_ratio"])
+        self.assertIs(frozen, oos)
 
     def test_llm_runner_has_no_compare_mode(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -91,6 +141,29 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertFalse(selection["gate"]["checks"]["llm_validity"])
         self.assertFalse(selection["gate"]["checks"]["prompt_market_data"])
         self.assertFalse(selection["deployment_allowed"])
+
+    def test_llm_validity_excludes_explicit_no_call_warmup(self):
+        metrics = {
+            "trade_count": 30,
+            "total_return_pct": 1,
+            "profit_factor": 1.2,
+            "net_pnl": 100,
+            "max_drawdown_pct": 1,
+            "stress_2x_cost_return_pct": 0.5,
+        }
+        gate = evaluate_candidate_gate(
+            candidate="llm",
+            account={"metrics": metrics},
+            policy={
+                "decision_requests": 450,
+                "warmup_skips": 350,
+                "provider_eligible_decisions": 100,
+                "valid_responses": 98,
+            },
+            prompt_data_gate=prompt_data_gate(),
+        )
+
+        self.assertTrue(gate["checks"]["llm_validity"])
 
     def test_positive_no_loss_sample_passes_pf_but_not_trade_gate(self):
         accounts = {

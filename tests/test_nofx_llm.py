@@ -29,6 +29,14 @@ from tests.test_nofx_parser import SAMPLE_PROMPT, request_with_prompt
 
 
 class NofxLlmTest(unittest.TestCase):
+    def test_replay_cache_creates_parent_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested" / "cache.sqlite"
+            cache = ReplayCache(path)
+            cache.close()
+
+            self.assertTrue(path.is_file())
+
     def test_extracts_openai_content_and_decision_array(self):
         content = '<reasoning>wait</reasoning><decision>```json\n[{"symbol":"HYPEUSDT","action":"wait"}]\n```</decision>'
         payload = json.dumps({"choices": [{"message": {"content": content}}]})

@@ -75,6 +75,12 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 由确定性风控代码约束。重新运行相同参数会优先使用缓存。`--mode` 参数已移除，避免
 一次运行同时生成代码和 LLM 结果。
 
+`--llm-strategy-version` 显式选择策略提示词。默认 `vergex-llm-strategy-v1` 用于复现旧报告；
+`vergex-llm-strategy-v2` 是 AI500 的对称多周期趋势研究版。v2 只有在所需周期的 EMA、MACD
+和 RSI 已全部形成时才调用模型，预热期只累计历史并记为 `warmup_skips`，不判断方向、不开仓、
+不消耗接口请求。LLM schema 有效率以 `provider_eligible_decisions` 为分母，不把无调用预热算成
+无效响应。
+
 ## 两阶段运行
 
 ```bash
@@ -142,6 +148,52 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 3,137 个决策产生 170 笔已平仓交易，收益 -10.310%、PF 0.744、最大回撤 11.079%，
 双倍成本收益 -13.567%；虽然 LLM 有效率为 98.06%，但所有收益 gate 均失败。该结果否定
 当前 AI500 LLM 策略的跨历史稳定性，不得因短窗口 OOS 盈利而进入持续模拟盘。
+
+## v2 开发期回放
+
+新策略必须先使用开发期，不读取冻结 OOS：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_backtest.py \
+  --db alpha_backtest_lab.sqlite \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --research-development-only \
+  --llm-strategy-version vergex-llm-strategy-v2 \
+  --max-decisions 5000 \
+  --max-provider-calls 5000 \
+  --max-estimated-prompt-tokens 15000 \
+  --max-output-tokens 2048 \
+  --cache /tmp/vergex_llm_v2/ai500-development.sqlite \
+  --execute-llm \
+  --output reports/vergex/ai500-llm-v2-development.json
+```
+
+15,000 是按字符数计算的保守本地估算上限，不是实际 token 目标。第一批真实响应显示估算约为
+实际输入的 1.5 倍；实际平均输入仍要求不超过 10,000 token。开发期报告始终强制
+`frozen_oos_window=false`，只能选择一个候选进入未来数据验证，不能直接部署。
+
+长任务应使用退出 SSH 后仍存活的控制器。`start` 后无需保持当前 shell；状态和日志路径会打印：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_job.py start \
+  --name ai500-v2-development -- \
+  --db alpha_backtest_lab.sqlite \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --research-development-only \
+  --llm-strategy-version vergex-llm-strategy-v2 \
+  --max-decisions 5000 \
+  --max-provider-calls 5000 \
+  --max-estimated-prompt-tokens 15000 \
+  --max-output-tokens 2048 \
+  --cache /tmp/vergex_llm_v2/ai500-development.sqlite \
+  --execute-llm \
+  --output reports/vergex/ai500-llm-v2-development.json
+
+.venv/bin/python scripts/run_vergex_llm_job.py status --name ai500-v2-development
+.venv/bin/python scripts/run_vergex_llm_job.py stop --name ai500-v2-development
+```
 
 ## 部署 gate
 

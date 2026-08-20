@@ -23,6 +23,7 @@ class VergexLlmStagedTest(unittest.TestCase):
             max_output_tokens=1024,
             max_estimated_prompt_tokens=10_000,
             llm_thinking_mode="disabled",
+            llm_strategy_version="vergex-llm-strategy-v2",
         )
 
         command = _build_batch_command(
@@ -37,6 +38,10 @@ class VergexLlmStagedTest(unittest.TestCase):
         self.assertEqual("nexus.json", command[command.index("--walkforward-report") + 1])
         self.assertNotIn("--mode", command)
         self.assertEqual("10", command[command.index("--max-provider-calls") + 1])
+        self.assertEqual(
+            "vergex-llm-strategy-v2",
+            command[command.index("--llm-strategy-version") + 1],
+        )
         self.assertEqual("external.json", command[command.index("--external-audit") + 1])
 
     def test_schema_and_open_gates(self):

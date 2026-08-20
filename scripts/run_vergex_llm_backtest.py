@@ -36,7 +36,12 @@ from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
 )
-from alpha_backtest_lab.vergex.llm import VergexLlmConfig, VergexLlmPolicy
+from alpha_backtest_lab.vergex.llm import (
+    VERGEX_LLM_STRATEGY_V1,
+    VERGEX_LLM_STRATEGY_VERSIONS,
+    VergexLlmConfig,
+    VergexLlmPolicy,
+)
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
 from alpha_backtest_lab.vergex.strategy import Ai500StrategyConfig, NexusStrategyConfig
@@ -54,12 +59,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
-    parser.add_argument(
+    research = parser.add_mutually_exclusive_group()
+    research.add_argument(
         "--research-full-history",
         action="store_true",
         help=(
             "Replay the frozen version allowlist from development_start through "
             "oos_end. Results are always research-only and cannot pass deployment gate."
+        ),
+    )
+    research.add_argument(
+        "--research-development-only",
+        action="store_true",
+        help=(
+            "Replay development_start through oos_start without reading frozen OOS. "
+            "Results are always research-only and cannot pass deployment gate."
         ),
     )
     parser.add_argument("--batch-size", type=int, default=4)
@@ -70,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-estimated-prompt-tokens", type=int, default=10_000)
     parser.add_argument("--max-output-tokens", type=int, default=1024)
     parser.add_argument("--llm-thinking-mode", choices=("disabled", "enabled"), default="disabled")
+    parser.add_argument(
+        "--llm-strategy-version",
+        choices=VERGEX_LLM_STRATEGY_VERSIONS,
+        default=VERGEX_LLM_STRATEGY_V1,
+    )
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--delay", type=float, default=0.0)
     parser.add_argument("--cache", default="/tmp/vergex_llm_counterfactual_cache.sqlite")
@@ -94,7 +113,11 @@ def main() -> int:
     except FrozenReportError as exc:
         raise SystemExit(str(exc)) from exc
     profile = get_agent_profile(args.agent)
-    window = _resolve_window(frozen, research_full_history=args.research_full_history)
+    window = _resolve_window(
+        frozen,
+        research_full_history=args.research_full_history,
+        research_development_only=args.research_development_only,
+    )
     external_audit = (
         _load_external_audit(
             Path(args.external_audit),
@@ -109,6 +132,7 @@ def main() -> int:
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     account = account_config(profile, strategy)
     llm_config = VergexLlmConfig(
+        strategy_version=args.llm_strategy_version,
         atr_stop_multiple=strategy.atr_stop_multiple,
         reward_risk=float(getattr(strategy, "reward_risk", 2.0)),
         risk_fraction=strategy.risk_fraction,
@@ -140,6 +164,7 @@ def main() -> int:
             "agent": args.agent,
             "walkforward_report": args.walkforward_report,
             "window": window,
+            "llm_strategy_version": args.llm_strategy_version,
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
@@ -200,14 +225,20 @@ def main() -> int:
         cache.close()
     _enforce_cache_limit(cache_path, args.max_cache_mib)
     body = result.to_dict(args.include_equity_curve)
+    prompt_data_gate = _prompt_data_gate_for_window(
+        body["data"],
+        frozen_versions=tuple(frozen["versions"]),
+        frozen_gate=frozen["data_gate"],
+        deployment_eligible=bool(window["deployment_eligible"]),
+    )
     gate = evaluate_candidate_gate(
         candidate="llm",
         account=body["accounts"]["llm"],
         policy=body["policies"]["llm"],
-        prompt_data_gate=frozen["data_gate"],
+        prompt_data_gate=prompt_data_gate,
         external_audit=external_audit,
     )
-    if args.research_full_history:
+    if not window["deployment_eligible"]:
         gate = _force_research_only_gate(gate)
     selection = single_candidate_selection("llm", gate)
     report = {
@@ -215,7 +246,7 @@ def main() -> int:
         "run": {
             "engine": (
                 "vergex_llm_research_counterfactual_v1"
-                if args.research_full_history
+                if not window["deployment_eligible"]
                 else "vergex_llm_counterfactual_v1"
             ),
             "git_commit": _git_commit(),
@@ -227,6 +258,7 @@ def main() -> int:
             "model": provider.model,
             "model_identity_gate": model_gate,
             "llm_thinking_mode": args.llm_thinking_mode,
+            "llm_strategy_version": args.llm_strategy_version,
             "max_output_tokens": args.max_output_tokens,
             "max_estimated_prompt_tokens": args.max_estimated_prompt_tokens,
             "max_decisions": args.max_decisions,
@@ -239,6 +271,9 @@ def main() -> int:
                 "observed_database_metadata_sha256"
             ],
             "database_validation": frozen["_database_validation"],
+            "prompt_data_gate_source": (
+                "frozen_oos" if window["deployment_eligible"] else "observed_run_window"
+            ),
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
@@ -268,19 +303,27 @@ def _strategy_config(agent: str, parameters: dict[str, Any]):
 
 
 def _resolve_window(
-    frozen: dict[str, Any], *, research_full_history: bool
+    frozen: dict[str, Any],
+    *,
+    research_full_history: bool,
+    research_development_only: bool = False,
 ) -> dict[str, Any]:
     split = frozen["split"]
-    if research_full_history:
+    if research_full_history or research_development_only:
         start = split.get("development_start")
         if not isinstance(start, str) or not start:
             raise SystemExit(
-                "walk-forward report has no development_start for full-history research"
+                "walk-forward report has no development_start for research"
             )
+        end = split["oos_start"] if research_development_only else split["oos_end"]
         return {
-            "kind": "full_history_research",
+            "kind": (
+                "development_research"
+                if research_development_only
+                else "full_history_research"
+            ),
             "start": start,
-            "end": str(split["oos_end"]),
+            "end": str(end),
             "deployment_eligible": False,
         }
     return {
@@ -299,6 +342,36 @@ def _force_research_only_gate(gate: dict[str, Any]) -> dict[str, Any]:
         "checks": checks,
         "research_only": True,
         "diagnostic_checks_without_window_passed": all(gate["checks"].values()),
+    }
+
+
+def _prompt_data_gate_for_window(
+    data: dict[str, Any],
+    *,
+    frozen_versions: tuple[str, ...],
+    frozen_gate: dict[str, Any],
+    deployment_eligible: bool,
+) -> dict[str, Any]:
+    if deployment_eligible:
+        return frozen_gate
+    records = data.get("versions", {})
+    seen = sum(
+        int(records.get(version, {}).get("requests_seen", 0))
+        for version in frozen_versions
+    )
+    accepted = sum(
+        int(records.get(version, {}).get("requests_accepted", 0))
+        for version in frozen_versions
+    )
+    ratio = accepted / seen if seen else 0.0
+    checks = {"requests_present": seen > 0, "parse_ratio": ratio >= 0.98}
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "accepted_requests": accepted,
+        "selected_version_requests": seen,
+        "parse_ratio": ratio,
+        "minimum_parse_ratio": 0.98,
     }
 
 

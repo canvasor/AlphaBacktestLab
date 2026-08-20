@@ -9,7 +9,14 @@ from alpha_backtest_lab.nofx.llm import OllamaCloudProvider
 from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
 from alpha_backtest_lab.vergex.actions import parse_action_response
 from alpha_backtest_lab.vergex.compact_prompt import VergexCompactPromptBuilder
-from alpha_backtest_lab.vergex.llm import VergexLlmPolicy
+from alpha_backtest_lab.vergex.llm import (
+    VERGEX_LLM_STRATEGY_V1,
+    VERGEX_LLM_STRATEGY_V2,
+    VergexLlmConfig,
+    VergexLlmPolicy,
+    _v2_market_ready,
+    compact_system_prompt,
+)
 from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
 from alpha_backtest_lab.vergex.profiles import AI500_PROFILE, NEXUS_PROFILE
 from alpha_backtest_lab.vergex.parser import parse_vergex_prompt
@@ -42,6 +49,76 @@ class Response:
 
 
 class VergexLlmTest(unittest.TestCase):
+    def test_v2_is_explicit_symmetric_and_does_not_change_v1(self):
+        v1 = compact_system_prompt(AI500_PROFILE, VERGEX_LLM_STRATEGY_V1)
+        v2 = compact_system_prompt(AI500_PROFILE, VERGEX_LLM_STRATEGY_V2)
+
+        self.assertIn("Trade exhaustion reversals", v1)
+        self.assertNotIn("regime-first", v1)
+        self.assertIn("symmetric regime-first trend policy", v2)
+        self.assertIn("mirror every comparison", v2)
+        self.assertIn("position or pending order", v2)
+        self.assertIn("Return exactly one tool call", v2)
+        self.assertNotEqual(v1, v2)
+
+    def test_policy_config_records_strategy_and_prompt_versions(self):
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        policy = VergexLlmPolicy(
+            AI500_PROFILE,
+            provider,
+            config=VergexLlmConfig(strategy_version=VERGEX_LLM_STRATEGY_V2),
+        )
+
+        self.assertEqual(VERGEX_LLM_STRATEGY_V2, policy.config()["strategy_version"])
+        self.assertEqual("vergex-compact-v1", policy.config()["prompt_version"])
+
+    def test_v2_readiness_requires_complete_features_for_one_eligible_symbol(self):
+        fields = {
+            "ema20": 1.0,
+            "ema50": 1.0,
+            "ema_slope_pct": 0.1,
+            "macd": 0.1,
+            "rsi14": 50.0,
+        }
+        payload = {
+            "symbols": {
+                "BTCUSDT": {
+                    "eligible": True,
+                    "tf": {timeframe: dict(fields) for timeframe in ("15m", "1h", "4h")},
+                }
+            }
+        }
+
+        self.assertTrue(_v2_market_ready(payload, AI500_PROFILE))
+        payload["symbols"]["BTCUSDT"]["tf"]["4h"]["ema50"] = None
+        self.assertFalse(_v2_market_ready(payload, AI500_PROFILE))
+
+    def test_v2_skips_provider_while_indicators_are_warming_up(self):
+        snapshot = market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=AI500_PROFILE.decision_delay_minutes,
+            decision_timeframe=AI500_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        policy = VergexLlmPolicy(
+            AI500_PROFILE,
+            provider,
+            config=VergexLlmConfig(strategy_version=VERGEX_LLM_STRATEGY_V2),
+        )
+
+        actions = policy.decide(
+            snapshot, PortfolioAccount().snapshot(snapshot.market_time), market
+        )
+
+        self.assertEqual((), actions)
+        self.assertEqual(1, policy.stats()["warmup_skips"])
+        self.assertEqual(0, policy.stats()["provider_calls"])
+
     def test_ollama_transmits_tools_and_normalizes_native_tool_call(self):
         captured = request(prompt())
         provider = OllamaCloudProvider(
