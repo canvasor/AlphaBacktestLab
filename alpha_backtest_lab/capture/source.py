@@ -177,17 +177,32 @@ class CapturedRequestSource:
             conn.close()
 
     def coverage(self) -> dict[str, int | str | None]:
+        return self.range_coverage()
+
+    def range_coverage(
+        self, *, start: str | None = None, end: str | None = None
+    ) -> dict[str, int | str | None]:
+        clauses = ["platform_name = ?", "agent_name = ?"]
+        params: list[object] = [self.platform_name, self.agent_name]
+        if start:
+            clauses.append("created_at >= ?")
+            params.append(start)
+        if end:
+            clauses.append("created_at < ?")
+            params.append(end)
         conn = self._connect()
         try:
             row = conn.execute(
-                """
+                f"""
                 SELECT count(*) AS request_count,
+                       min(id) AS first_request_id,
+                       max(id) AS last_request_id,
                        min(created_at) AS first_created_at,
                        max(created_at) AS last_created_at
                 FROM proxy_llm_requests INDEXED BY idx_proxy_llm_agent_time
-                WHERE platform_name = ? AND agent_name = ?
+                WHERE {' AND '.join(clauses)}
                 """,
-                (self.platform_name, self.agent_name),
+                params,
             ).fetchone()
             return dict(row)
         finally:

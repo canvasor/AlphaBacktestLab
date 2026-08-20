@@ -54,6 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
+    parser.add_argument(
+        "--research-full-history",
+        action="store_true",
+        help=(
+            "Replay the frozen version allowlist from development_start through "
+            "oos_end. Results are always research-only and cannot pass deployment gate."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int, default=10)
     parser.add_argument("--max-provider-calls", type=int, default=10)
@@ -86,6 +94,7 @@ def main() -> int:
     except FrozenReportError as exc:
         raise SystemExit(str(exc)) from exc
     profile = get_agent_profile(args.agent)
+    window = _resolve_window(frozen, research_full_history=args.research_full_history)
     external_audit = (
         _load_external_audit(
             Path(args.external_audit),
@@ -130,10 +139,12 @@ def main() -> int:
             "model_identity_gate": model_gate,
             "agent": args.agent,
             "walkforward_report": args.walkforward_report,
+            "window": window,
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
             "prompt_data_gate": frozen["data_gate"],
+            "database_validation": frozen["_database_validation"],
             "market_data_policy": dict(MARKET_DATA_POLICY),
             "external_audit": {
                 "path": args.external_audit,
@@ -170,8 +181,8 @@ def main() -> int:
     policies = {"llm": llm_policy}
     requests = _with_progress(
         source.iter_requests(
-            start=str(frozen["split"]["oos_start"]),
-            end=str(frozen["split"]["oos_end"]),
+            start=window["start"],
+            end=window["end"],
         ),
         every=args.progress_every,
     )
@@ -196,15 +207,22 @@ def main() -> int:
         prompt_data_gate=frozen["data_gate"],
         external_audit=external_audit,
     )
+    if args.research_full_history:
+        gate = _force_research_only_gate(gate)
     selection = single_candidate_selection("llm", gate)
     report = {
         "schema_version": 1,
         "run": {
-            "engine": "vergex_llm_counterfactual_v1",
+            "engine": (
+                "vergex_llm_research_counterfactual_v1"
+                if args.research_full_history
+                else "vergex_llm_counterfactual_v1"
+            ),
             "git_commit": _git_commit(),
             "git_dirty": _git_dirty(),
             "agent": args.agent,
             "mode": "llm",
+            "window": window,
             "provider": provider.name,
             "model": provider.model,
             "model_identity_gate": model_gate,
@@ -216,7 +234,11 @@ def main() -> int:
             "source_db_mode": "read-only/query-only; keyset body batches <= 8",
             "walkforward_report": args.walkforward_report,
             "external_audit": args.external_audit,
-            "database_metadata_sha256": source.database_identity()["metadata_sha256"],
+            "database_metadata_sha256": frozen["run"]["database_metadata_sha256"],
+            "observed_database_metadata_sha256": frozen["_database_validation"][
+                "observed_database_metadata_sha256"
+            ],
+            "database_validation": frozen["_database_validation"],
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],
@@ -245,6 +267,41 @@ def _strategy_config(agent: str, parameters: dict[str, Any]):
     )
 
 
+def _resolve_window(
+    frozen: dict[str, Any], *, research_full_history: bool
+) -> dict[str, Any]:
+    split = frozen["split"]
+    if research_full_history:
+        start = split.get("development_start")
+        if not isinstance(start, str) or not start:
+            raise SystemExit(
+                "walk-forward report has no development_start for full-history research"
+            )
+        return {
+            "kind": "full_history_research",
+            "start": start,
+            "end": str(split["oos_end"]),
+            "deployment_eligible": False,
+        }
+    return {
+        "kind": "frozen_oos",
+        "start": str(split["oos_start"]),
+        "end": str(split["oos_end"]),
+        "deployment_eligible": True,
+    }
+
+
+def _force_research_only_gate(gate: dict[str, Any]) -> dict[str, Any]:
+    checks = {**gate["checks"], "frozen_oos_window": False}
+    return {
+        **gate,
+        "passed": False,
+        "checks": checks,
+        "research_only": True,
+        "diagnostic_checks_without_window_passed": all(gate["checks"].values()),
+    }
+
+
 def _load_external_audit(
     path: Path,
     *,
@@ -263,7 +320,7 @@ def _load_external_audit(
         validate_external_audit_report(
             report,
             agent=agent,
-            database_metadata_sha256=source.database_identity()["metadata_sha256"],
+            database_metadata_sha256=frozen["run"]["database_metadata_sha256"],
             versions=frozen["versions"],
             oos_start=str(frozen["split"]["oos_start"]),
             oos_end=str(frozen["split"]["oos_end"]),

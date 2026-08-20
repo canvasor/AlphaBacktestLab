@@ -113,6 +113,36 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 数据库 SHA、冻结版本、OOS 边界、决策数、账户配置或时间线 SHA 不一致的报告。只有各自
 部署 gate 已通过的候选才参与收益择优；都未通过时 `winner` 为 `null`，系统保持研究模式。
 
+## 全历史研究回放
+
+需要扩大 LLM 行为和交易样本时，可以显式运行冻结版本范围内的全部历史。该模式包含开发期，
+因此无论收益如何都会写入 `frozen_oos_window=false` 并强制禁止部署，也不能输入 OOS 比较器：
+
+```bash
+.venv/bin/python scripts/run_vergex_llm_backtest.py \
+  --db alpha_backtest_lab.sqlite \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --research-full-history \
+  --max-decisions 5000 \
+  --max-provider-calls 15000 \
+  --max-estimated-prompt-tokens 12000 \
+  --max-output-tokens 2048 \
+  --cache /tmp/vergex_llm_full/ai500-full-history.sqlite \
+  --execute-llm \
+  --output reports/vergex/ai500-llm-research-full-history.json
+```
+
+报告仍只包含 `llm` 账户。这个结果用于诊断跨版本稳定性、积累交易样本和决定下一版研究方向，
+不能替代冻结 OOS 或真正的后续前向数据。
+
+截至 2026-08-20，AI500 全历史研究回放已经完成。报告仅保存在本地
+`reports/vergex/ai500-llm-research-full-history.json`，SHA-256 为
+`74ccc1af4b95344ab78c0af2aeffa20960f3e5f6e0ce5ee04fdfdba00e10fbd6`。
+3,137 个决策产生 170 笔已平仓交易，收益 -10.310%、PF 0.744、最大回撤 11.079%，
+双倍成本收益 -13.567%；虽然 LLM 有效率为 98.06%，但所有收益 gate 均失败。该结果否定
+当前 AI500 LLM 策略的跨历史稳定性，不得因短窗口 OOS 盈利而进入持续模拟盘。
+
 ## 部署 gate
 
 代码或 LLM 候选都必须同时满足：至少 30 笔已平仓交易、收益为正、PF 至少 1.1、最大回撤不超过 10%、双倍成本仍为正。LLM 还必须达到至少 98% schema 有效率。行情采用 `captured_prompt_only` 模式：只使用数据库中 Agent 当时实际可见的数据，不用外部 K 线补齐、插值或扩大历史窗口。

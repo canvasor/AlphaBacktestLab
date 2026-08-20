@@ -70,6 +70,16 @@ class CapturedRequestSourceTest(unittest.TestCase):
             self.assertEqual([1, 2, 3], [item.id for item in source.iter_requests()])
             self.assertEqual([1, 3], [item.id for item in source.iter_daily_samples()])
             self.assertEqual(3, source.coverage()["request_count"])
+            self.assertEqual(
+                {
+                    "request_count": 2,
+                    "first_request_id": 2,
+                    "last_request_id": 3,
+                    "first_created_at": "2026-01-01T01:00:00+00:00",
+                    "last_created_at": "2026-01-02T00:00:00+00:00",
+                },
+                source.range_coverage(start="2026-01-01T01:00:00+00:00"),
+            )
             self.assertEqual(path.stat().st_size, source.database_identity()["size_bytes"])
 
             versions = list(source.iter_request_versions())

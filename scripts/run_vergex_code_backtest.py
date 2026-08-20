@@ -76,6 +76,7 @@ def main() -> int:
                     "versions": frozen["versions"],
                     "max_decisions": args.max_decisions,
                     "prompt_data_gate": frozen["data_gate"],
+                    "database_validation": frozen["_database_validation"],
                     "market_data_policy": dict(MARKET_DATA_POLICY),
                     "source_db_mode": "read-only/query-only; keyset body batches <= 8",
                 },
@@ -120,7 +121,11 @@ def main() -> int:
             "max_decisions": args.max_decisions,
             "source_db_mode": "read-only/query-only; keyset body batches <= 8",
             "walkforward_report": args.walkforward_report,
-            "database_metadata_sha256": source.database_identity()["metadata_sha256"],
+            "database_metadata_sha256": frozen["run"]["database_metadata_sha256"],
+            "observed_database_metadata_sha256": frozen["_database_validation"][
+                "observed_database_metadata_sha256"
+            ],
+            "database_validation": frozen["_database_validation"],
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
             "versions": frozen["versions"],

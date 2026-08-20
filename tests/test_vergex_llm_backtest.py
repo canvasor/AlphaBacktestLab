@@ -8,10 +8,38 @@ from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
 )
-from scripts.run_vergex_llm_backtest import _model_identity_gate, build_parser
+from scripts.run_vergex_llm_backtest import (
+    _force_research_only_gate,
+    _model_identity_gate,
+    _resolve_window,
+    build_parser,
+)
 
 
 class VergexLlmBacktestTest(unittest.TestCase):
+    def test_full_history_window_is_explicitly_research_only(self):
+        frozen = {
+            "split": {
+                "development_start": "2026-05-01T00:00:00+00:00",
+                "oos_start": "2026-07-01T00:00:00+00:00",
+                "oos_end": "2026-08-01T00:00:00+00:00",
+            }
+        }
+
+        research = _resolve_window(frozen, research_full_history=True)
+        oos = _resolve_window(frozen, research_full_history=False)
+        gate = _force_research_only_gate(
+            {"passed": True, "checks": {"positive_return": True}}
+        )
+
+        self.assertEqual("full_history_research", research["kind"])
+        self.assertEqual(frozen["split"]["development_start"], research["start"])
+        self.assertFalse(research["deployment_eligible"])
+        self.assertEqual("frozen_oos", oos["kind"])
+        self.assertFalse(gate["passed"])
+        self.assertFalse(gate["checks"]["frozen_oos_window"])
+        self.assertTrue(gate["diagnostic_checks_without_window_passed"])
+
     def test_llm_runner_has_no_compare_mode(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

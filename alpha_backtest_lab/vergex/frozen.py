@@ -27,9 +27,6 @@ def load_frozen_walkforward_report(
     run = report.get("run")
     if not isinstance(run, dict) or run.get("agent") != agent:
         raise FrozenReportError("walk-forward report does not match agent")
-    identity = source.database_identity()["metadata_sha256"]
-    if run.get("database_metadata_sha256") != identity:
-        raise FrozenReportError("walk-forward report database identity does not match --db")
     versions = report.get("versions")
     if not isinstance(versions, list) or not versions or not all(
         isinstance(value, str) and value for value in versions
@@ -48,8 +45,61 @@ def load_frozen_walkforward_report(
         for key in ("oos_start", "oos_end")
     ):
         raise FrozenReportError("walk-forward report has no valid frozen OOS window")
+    database_validation = _validate_database_identity(report, source)
     validate_prompt_data_gate(report.get("data_gate"))
+    report["_database_validation"] = database_validation
     return report
+
+
+def _validate_database_identity(
+    report: dict[str, Any], source: VergexRequestSource
+) -> dict[str, Any]:
+    run = report["run"]
+    expected = run.get("database_metadata_sha256")
+    observed = source.database_identity()["metadata_sha256"]
+    if not isinstance(expected, str) or not expected:
+        raise FrozenReportError("walk-forward report has no database identity")
+    if observed == expected:
+        return {
+            "mode": "exact_metadata",
+            "frozen_database_metadata_sha256": expected,
+            "observed_database_metadata_sha256": observed,
+            "passed": True,
+        }
+
+    split = report.get("split")
+    oos = report.get("oos")
+    data = oos.get("data") if isinstance(oos, dict) else None
+    if not isinstance(split, dict) or not isinstance(data, dict):
+        raise FrozenReportError(
+            "walk-forward report database identity does not match --db"
+        )
+    current = source.range_coverage(
+        start=str(split.get("oos_start", "")), end=str(split.get("oos_end", ""))
+    )
+    expected_boundary = {
+        "request_count": data.get("requests_seen"),
+        "first_request_id": data.get("first_request_id"),
+        "last_request_id": data.get("last_request_id"),
+    }
+    current_boundary = {
+        key: current.get(key)
+        for key in ("request_count", "first_request_id", "last_request_id")
+    }
+    if (
+        any(not isinstance(value, int) for value in expected_boundary.values())
+        or current_boundary != expected_boundary
+    ):
+        raise FrozenReportError(
+            "walk-forward report database identity changed and frozen OOS boundary does not match"
+        )
+    return {
+        "mode": "append_only_oos_boundary",
+        "frozen_database_metadata_sha256": expected,
+        "observed_database_metadata_sha256": observed,
+        "oos_boundary": current_boundary,
+        "passed": True,
+    }
 
 
 def validate_prompt_data_gate(value: object) -> dict[str, Any]:
