@@ -5,7 +5,7 @@ import math
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from typing import Iterable
+from typing import Any, Iterable
 
 from alpha_backtest_lab.market import TIMEFRAME_MINUTES, Candle
 
@@ -337,6 +337,102 @@ class PortfolioAccount:
                 for at, equity in self.equity_curve
             ]
         return result
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "config": asdict(self.config),
+            "balance": self.balance,
+            "positions": [
+                self._serialize_position(position)
+                for position in sorted(self.positions.values(), key=lambda item: item.position_id)
+            ],
+            "pending_orders": [
+                {
+                    "order_id": order.order_id,
+                    "decision_id": order.decision_id,
+                    "sequence": order.sequence,
+                    "submitted_at": order.submitted_at.isoformat(),
+                    "action": asdict(order.action),
+                    "min_order_notional": order.min_order_notional,
+                    "min_order_quantity": order.min_order_quantity,
+                    "eligible_after_bars": order.eligible_after_bars,
+                    "bars_seen": order.bars_seen,
+                }
+                for order in sorted(
+                    self.pending_orders.values(), key=lambda item: item.order_id
+                )
+            ],
+            "trades": [self._serialize_trade(trade) for trade in self.trades],
+            "events": [dict(event) for event in self.events],
+            "equity_curve": [
+                {"at": at.isoformat(), "equity": equity}
+                for at, equity in self.equity_curve
+            ],
+            "last_prices": dict(sorted(self._last_prices.items())),
+            "last_market_at": {
+                symbol: at.isoformat()
+                for symbol, at in sorted(self._last_market_at.items())
+            },
+            "new_positions_by_decision": dict(self._new_positions_by_decision),
+            "closed_position_ids": sorted(self._closed_position_ids),
+        }
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        value: dict[str, Any],
+        *,
+        expected_config: PortfolioConfig | None = None,
+    ) -> "PortfolioAccount":
+        if value.get("schema_version") != 1 or not isinstance(value.get("config"), dict):
+            raise ValueError("unsupported portfolio account state")
+        config = PortfolioConfig(**value["config"])
+        if expected_config is not None and config != expected_config:
+            raise ValueError("portfolio account state config does not match runtime config")
+        account = cls(config)
+        account.balance = float(value["balance"])
+        account.positions = {
+            position.position_id: position
+            for raw in _state_list(value, "positions")
+            for position in (_position_from_state(raw),)
+        }
+        account.pending_orders = {
+            order.order_id: order
+            for raw in _state_list(value, "pending_orders")
+            for order in (_order_from_state(raw),)
+        }
+        account.trades = [
+            _trade_from_state(raw) for raw in _state_list(value, "trades")
+        ]
+        events = _state_list(value, "events")
+        if any(not isinstance(event, dict) for event in events):
+            raise ValueError("portfolio account events must be objects")
+        account.events = [dict(event) for event in events]
+        account.equity_curve = [
+            (datetime.fromisoformat(str(raw["at"])), float(raw["equity"]))
+            for raw in _state_list(value, "equity_curve")
+        ]
+        account._last_prices = {
+            str(symbol): float(price)
+            for symbol, price in _state_mapping(value, "last_prices").items()
+        }
+        account._last_market_at = {
+            str(symbol): datetime.fromisoformat(str(at))
+            for symbol, at in _state_mapping(value, "last_market_at").items()
+        }
+        account._new_positions_by_decision = Counter(
+            {
+                str(decision_id): int(count)
+                for decision_id, count in _state_mapping(
+                    value, "new_positions_by_decision"
+                ).items()
+            }
+        )
+        account._closed_position_ids = {
+            str(position_id) for position_id in _state_list(value, "closed_position_ids")
+        }
+        return account
 
     def _process_orders(self, bar: Candle) -> None:
         orders = sorted(
@@ -726,3 +822,43 @@ def _slipped_price(raw: float, side: str, *, opening: bool, bps: float) -> float
 def _stable_id(prefix: str, decision_id: str, sequence: int, call_id: str) -> str:
     digest = hashlib.sha256(f"{decision_id}\0{sequence}\0{call_id}".encode("utf-8")).hexdigest()
     return f"{prefix}_{digest[:20]}"
+
+
+def _state_list(value: dict[str, Any], key: str) -> list[Any]:
+    item = value.get(key)
+    if not isinstance(item, list):
+        raise ValueError(f"portfolio account state {key} must be a list")
+    return item
+
+
+def _state_mapping(value: dict[str, Any], key: str) -> dict[str, Any]:
+    item = value.get(key)
+    if not isinstance(item, dict):
+        raise ValueError(f"portfolio account state {key} must be an object")
+    return item
+
+
+def _position_from_state(raw: Any) -> PortfolioPosition:
+    if not isinstance(raw, dict):
+        raise ValueError("portfolio position state must be an object")
+    values = dict(raw)
+    values["opened_at"] = datetime.fromisoformat(str(values["opened_at"]))
+    return PortfolioPosition(**values)
+
+
+def _order_from_state(raw: Any) -> PortfolioOrder:
+    if not isinstance(raw, dict) or not isinstance(raw.get("action"), dict):
+        raise ValueError("portfolio order state must be an object")
+    values = dict(raw)
+    values["submitted_at"] = datetime.fromisoformat(str(values["submitted_at"]))
+    values["action"] = VergexAction(**values["action"])
+    return PortfolioOrder(**values)
+
+
+def _trade_from_state(raw: Any) -> PortfolioTrade:
+    if not isinstance(raw, dict):
+        raise ValueError("portfolio trade state must be an object")
+    values = dict(raw)
+    values["entry_at"] = datetime.fromisoformat(str(values["entry_at"]))
+    values["exit_at"] = datetime.fromisoformat(str(values["exit_at"]))
+    return PortfolioTrade(**values)

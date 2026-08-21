@@ -68,6 +68,15 @@ class CapturedRequestSourceTest(unittest.TestCase):
                 path, platform_name="Vergex", agent_name="ai500", batch_size=1
             )
             self.assertEqual([1, 2, 3], [item.id for item in source.iter_requests()])
+            self.assertEqual(
+                [2, 3],
+                [
+                    item.id
+                    for item in source.iter_requests(
+                        after=("2026-01-01T00:00:00+00:00", 1)
+                    )
+                ],
+            )
             self.assertEqual([1, 3], [item.id for item in source.iter_daily_samples()])
             self.assertEqual(3, source.coverage()["request_count"])
             self.assertEqual(

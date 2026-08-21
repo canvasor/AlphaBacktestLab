@@ -69,6 +69,7 @@ class VergexLlmPolicy:
         max_provider_calls: int = 200,
         max_estimated_prompt_tokens: int = 10_000,
         compact_prompt_config: CompactPromptConfig | None = None,
+        halt_on_provider_budget_exhausted: bool = False,
     ) -> None:
         if max_provider_calls < 0:
             raise ValueError("max_provider_calls cannot be negative")
@@ -79,6 +80,7 @@ class VergexLlmPolicy:
         self.config_value = config or VergexLlmConfig()
         self.max_provider_calls = max_provider_calls
         self.max_estimated_prompt_tokens = max_estimated_prompt_tokens
+        self.halt_on_provider_budget_exhausted = halt_on_provider_budget_exhausted
         self.prompt_builder = VergexCompactPromptBuilder(compact_prompt_config)
         configured_limit = provider.max_network_calls
         provider.max_network_calls = (
@@ -208,6 +210,8 @@ class VergexLlmPolicy:
         except LlmProviderCallBudgetExceeded as exc:
             self._counters["provider_budget_exhausted"] += 1
             self._record_error(snapshot, exc)
+            if self.halt_on_provider_budget_exhausted:
+                raise
             return ()
         except (LlmDecisionError, VergexActionError, requests.RequestException) as exc:
             self._counters["invalid_responses"] += 1
@@ -253,6 +257,70 @@ class VergexLlmPolicy:
             "risk_sizing_buffer": self.config_value.risk_sizing_buffer,
             "max_notional_fraction": self.config_value.max_notional_fraction,
         }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "config": self.config(),
+            "max_provider_calls": self.max_provider_calls,
+            "max_estimated_prompt_tokens": self.max_estimated_prompt_tokens,
+            "halt_on_provider_budget_exhausted": self.halt_on_provider_budget_exhausted,
+            "counters": dict(self._counters),
+            "usage": dict(self._usage),
+            "actions": dict(self._actions),
+            "errors": list(self._errors),
+            "samples": list(self._samples),
+            "prompt_builder": self.prompt_builder.state_dict(),
+            "provider": {
+                "name": self.provider.name,
+                "model": self.provider.model,
+                "logical_calls": self.provider.logical_calls,
+                "network_calls": self.provider.network_calls,
+            },
+        }
+
+    def load_state_dict(self, value: dict[str, Any]) -> None:
+        provider = value.get("provider")
+        if (
+            value.get("schema_version") != 1
+            or value.get("config") != self.config()
+            or value.get("max_provider_calls") != self.max_provider_calls
+            or value.get("max_estimated_prompt_tokens")
+            != self.max_estimated_prompt_tokens
+            or value.get("halt_on_provider_budget_exhausted")
+            is not self.halt_on_provider_budget_exhausted
+            or not isinstance(provider, dict)
+            or provider.get("name") != self.provider.name
+            or provider.get("model") != self.provider.model
+        ):
+            raise ValueError("Vergex LLM policy state does not match runtime config")
+        self._counters = _counter_state(value, "counters")
+        self._usage = _counter_state(value, "usage")
+        self._actions = _counter_state(value, "actions")
+        errors = value.get("errors")
+        samples = value.get("samples")
+        if not isinstance(errors, list) or not isinstance(samples, list):
+            raise ValueError("Vergex LLM policy samples must be lists")
+        self._errors = [dict(item) for item in errors if isinstance(item, dict)][:20]
+        self._samples = [dict(item) for item in samples if isinstance(item, dict)][:100]
+        prompt_builder = value.get("prompt_builder")
+        if not isinstance(prompt_builder, dict):
+            raise ValueError("Vergex compact prompt state is missing")
+        self.prompt_builder.load_state_dict(prompt_builder)
+        logical_calls = provider.get("logical_calls")
+        network_calls = provider.get("network_calls")
+        if (
+            isinstance(logical_calls, bool)
+            or not isinstance(logical_calls, int)
+            or logical_calls < 0
+            or isinstance(network_calls, bool)
+            or not isinstance(network_calls, int)
+            or network_calls < 0
+            or network_calls > self.max_provider_calls
+        ):
+            raise ValueError("Vergex LLM provider counter state is invalid")
+        self.provider.logical_calls = logical_calls
+        self.provider.network_calls = network_calls
 
     def _record_error(self, snapshot: VergexSnapshot, exc: Exception) -> None:
         if len(self._errors) < 20:
@@ -467,3 +535,15 @@ def _managed_open(
         take_profit=target,
         take_profit_fraction=1.0,
     )
+
+
+def _counter_state(value: dict[str, Any], key: str) -> Counter[str]:
+    raw = value.get(key)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Vergex LLM policy {key} must be an object")
+    parsed: dict[str, int | float] = {}
+    for name, item in raw.items():
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or item < 0:
+            raise ValueError(f"Vergex LLM policy {key} contains invalid counters")
+        parsed[str(name)] = item
+    return Counter(parsed)

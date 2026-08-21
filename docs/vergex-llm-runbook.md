@@ -2,7 +2,7 @@
 
 ## 当前结论
 
-截至 2026-08-18，AI500、Nexus 的代码策略和 LLM 小批回测均未通过部署 gate。系统必须保持研究模式，不启动持续模拟账户。AI500 的外部行情审计已通过；Nexus 报告完整性通过，23 个交易币种中 18 个通过，整体仍未通过。
+截至 2026-08-21，AI500 v2 开发期回放通过除“冻结 OOS 窗口”外的诊断 gate，允许进入后续数据上的持续影子验证，但仍禁止真实下单。Nexus 和旧 AI500 策略继续保持研究模式。AI500 的外部行情审计已通过；Nexus 报告完整性通过，23 个交易币种中 18 个通过，整体仍未通过。
 
 | 代理/模式 | 样本 | 收益 | PF | 结论 |
 |---|---:|---:|---:|---|
@@ -10,6 +10,7 @@
 | Nexus 代码冻结 OOS | 101 笔 | -1.618% | 0.855 | 不通过 |
 | AI500 LLM 前 40 决策 | 1 笔 | -0.457% | 0.000 | schema 38/40，不通过 |
 | Nexus LLM 前 40 决策 | 1 笔 | +1.139% | 无 | 仅 1 笔且响应不完整，不通过 |
+| AI500 LLM v2 开发期 | 118 笔 | +12.112% | 1.426 | 仅进入前向影子验证 |
 
 LLM 小批结果只用于协议和行为验证，不能与完整冻结 OOS 收益直接等价比较。两批实际模型均为 `deepseek-v4-flash:cloud`，thinking 关闭。
 
@@ -194,6 +195,54 @@ LLM_OLLAMA_MODEL=deepseek-v4-flash:cloud
 .venv/bin/python scripts/run_vergex_llm_job.py status --name ai500-v2-development
 .venv/bin/python scripts/run_vergex_llm_job.py stop --name ai500-v2-development
 ```
+
+## AI500 v2 持续前向影子账户
+
+前向服务只处理 `--forward-start` 之后新捕获的请求。代码策略和 LLM 策略共享同一条只含已闭合
+K 线的行情时间线，但各自拥有独立余额、持仓、挂单、成交、成本和权益曲线；任一账户的动作不会
+进入另一账户。服务只做反事实影子撮合，报告始终记录 `real_order_execution=false` 和
+`deployment_allowed=false`。
+
+候选固定为 `reports/vergex/ai500-llm-v2-development.json`，SHA-256 必须为
+`8b997ea06af1ab1a6782286634dc120d5c25feff23f094d1c20bc46e77ae9585`。运行器同时冻结
+walk-forward prompt 版本、策略参数、账户参数、模型、thinking 和 token 上限；未知 prompt 版本会
+立即停机，不能与原样本混算。
+
+首次启动前用当前 UTC 时间生成且永久保留一个前向起点。长任务必须由后台控制器启动：
+
+```bash
+FORWARD_START="2026-08-21T14:00:00+00:00"
+
+.venv/bin/python scripts/run_vergex_forward_job.py start \
+  --name ai500-v2-forward -- \
+  --db alpha_backtest_lab.sqlite \
+  --agent ai500 \
+  --walkforward-report reports/vergex/ai500-walkforward.json \
+  --candidate-report reports/vergex/ai500-llm-v2-development.json \
+  --candidate-sha256 8b997ea06af1ab1a6782286634dc120d5c25feff23f094d1c20bc46e77ae9585 \
+  --forward-start "$FORWARD_START" \
+  --state reports/vergex/forward/ai500-v2-state.json \
+  --report reports/vergex/forward/ai500-v2-report.json \
+  --cache reports/vergex/forward/ai500-v2-cache.sqlite \
+  --batch-size 4 \
+  --max-provider-calls 9000 \
+  --max-estimated-prompt-tokens 15000 \
+  --max-output-tokens 2048 \
+  --llm-thinking-mode disabled \
+  --execute-llm
+
+.venv/bin/python scripts/run_vergex_forward_job.py status --name ai500-v2-forward
+.venv/bin/python scripts/run_vergex_forward_job.py stop --name ai500-v2-forward
+```
+
+重启时必须使用 metadata 中完全相同的命令和 `FORWARD_START`；状态契约不一致会拒绝恢复。
+数据库始终通过只读、`query_only`、keyset 游标和最多 8 条正文的 batch 读取。每个完整 batch 后
+原子替换状态与报告；批处理中异常时保留上一完整检查点，并利用 LLM 缓存重放。可用空间低于
+2 GiB、缓存超过 50 MiB、LLM 预算耗尽或 prompt 版本漂移都会 fail closed 停机。
+
+前向择优至少需要连续观察 14 天且候选账户至少 50 笔已平仓交易，并同时满足：收益为正、
+PF 至少 1.1、最大回撤不超过 10%、双倍成本收益为正；LLM 还要求 schema 有效率至少 98%。
+通过后报告只会给出 `manual_review_for_promotion`，不能自动接真实交易。
 
 ## 部署 gate
 

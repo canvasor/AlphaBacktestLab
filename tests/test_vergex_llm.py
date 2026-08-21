@@ -5,7 +5,10 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from alpha_backtest_lab.market import Candle, RollingMarketState, TimeframeSnapshot
-from alpha_backtest_lab.nofx.llm import OllamaCloudProvider
+from alpha_backtest_lab.nofx.llm import (
+    LlmProviderCallBudgetExceeded,
+    OllamaCloudProvider,
+)
 from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
 from alpha_backtest_lab.vergex.actions import parse_action_response
 from alpha_backtest_lab.vergex.compact_prompt import VergexCompactPromptBuilder
@@ -74,6 +77,21 @@ class VergexLlmTest(unittest.TestCase):
         self.assertEqual(VERGEX_LLM_STRATEGY_V2, policy.config()["strategy_version"])
         self.assertEqual("vergex-compact-v1", policy.config()["prompt_version"])
 
+        policy._counters.update({"decision_requests": 3, "valid_responses": 2})
+        policy.provider.logical_calls = 2
+        policy.provider.network_calls = 2
+        restored_provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        restored = VergexLlmPolicy(
+            AI500_PROFILE,
+            restored_provider,
+            config=VergexLlmConfig(strategy_version=VERGEX_LLM_STRATEGY_V2),
+        )
+        restored.load_state_dict(policy.state_dict())
+
+        self.assertEqual(policy.state_dict(), restored.state_dict())
+
     def test_v2_readiness_requires_complete_features_for_one_eligible_symbol(self):
         fields = {
             "ema20": 1.0,
@@ -118,6 +136,30 @@ class VergexLlmTest(unittest.TestCase):
         self.assertEqual((), actions)
         self.assertEqual(1, policy.stats()["warmup_skips"])
         self.assertEqual(0, policy.stats()["provider_calls"])
+
+    def test_forward_policy_halts_when_provider_budget_is_exhausted(self):
+        snapshot = market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=AI500_PROFILE.decision_delay_minutes,
+            decision_timeframe=AI500_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        policy = VergexLlmPolicy(
+            AI500_PROFILE,
+            provider,
+            max_provider_calls=0,
+            halt_on_provider_budget_exhausted=True,
+        )
+
+        with self.assertRaises(LlmProviderCallBudgetExceeded):
+            policy.decide(
+                snapshot, PortfolioAccount().snapshot(snapshot.market_time), market
+            )
+
+        self.assertEqual(1, policy.stats()["provider_budget_exhausted"])
 
     def test_ollama_transmits_tools_and_normalizes_native_tool_call(self):
         captured = request(prompt())

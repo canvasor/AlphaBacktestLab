@@ -91,6 +91,37 @@ class VergexCodePolicy:
     def stats(self) -> dict[str, object]:
         return {**self.config(), **dict(self._counters)}
 
+    def state_dict(self) -> dict[str, object]:
+        state: dict[str, object] = {
+            "schema_version": 1,
+            "config": self.config(),
+            "counters": dict(self._counters),
+        }
+        if isinstance(self.strategy, NexusTrendStrategy):
+            state["last_entry_signal"] = {
+                symbol: at.isoformat()
+                for symbol, at in sorted(self.strategy._last_entry_signal.items())
+            }
+        return state
+
+    def load_state_dict(self, value: dict[str, object]) -> None:
+        if value.get("schema_version") != 1 or value.get("config") != self.config():
+            raise ValueError("Vergex code policy state does not match runtime config")
+        counters = value.get("counters")
+        if not isinstance(counters, dict):
+            raise ValueError("Vergex code policy counters must be an object")
+        self._counters = Counter(
+            {str(key): int(item) for key, item in counters.items()}
+        )
+        if isinstance(self.strategy, NexusTrendStrategy):
+            signals = value.get("last_entry_signal", {})
+            if not isinstance(signals, dict):
+                raise ValueError("Nexus entry signal state must be an object")
+            self.strategy._last_entry_signal = {
+                str(symbol): datetime.fromisoformat(str(at))
+                for symbol, at in signals.items()
+            }
+
 
 class Ai500ReversalStrategy:
     def __init__(self, config: Ai500StrategyConfig | None = None) -> None:

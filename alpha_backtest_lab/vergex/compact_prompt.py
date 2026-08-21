@@ -76,7 +76,15 @@ class VergexCompactPromptBuilder:
     ) -> dict[str, Any]:
         dataset = market.to_dataset()
         features: dict[tuple[str, str], tuple[BarFeatures, ...]] = {}
-        for key, candles in dataset.candles.items():
+        needed = {
+            (symbol, timeframe)
+            for symbol in snapshot.symbols
+            for timeframe in profile.required_timeframes
+        }
+        for key in self._feature_cache.keys() - needed:
+            del self._feature_cache[key]
+        for key in sorted(needed):
+            candles = dataset.candles.get(key, ())
             if not candles:
                 continue
             signature = (len(candles), candles[-1].timestamp, candles[-1].price_tuple())
@@ -155,6 +163,25 @@ class VergexCompactPromptBuilder:
             if rendered
             else 0.0,
         }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "counters": dict(self._counters),
+        }
+
+    def load_state_dict(self, value: dict[str, Any]) -> None:
+        if value.get("schema_version") != 1 or not isinstance(
+            value.get("counters"), dict
+        ):
+            raise ValueError("unsupported compact prompt builder state")
+        self._counters = Counter(
+            {
+                str(key): int(item)
+                for key, item in value["counters"].items()
+            }
+        )
+        self._feature_cache.clear()
 
 
 def _feature_row(current: BarFeatures, previous: BarFeatures | None) -> dict[str, Any]:

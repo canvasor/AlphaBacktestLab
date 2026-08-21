@@ -66,6 +66,7 @@ class CapturedRequestSource:
         *,
         start: str | None = None,
         end: str | None = None,
+        after: tuple[str, int] | None = None,
         limit: int | None = None,
         include_system_prompt: bool = True,
         include_raw_request: bool = True,
@@ -75,14 +76,14 @@ class CapturedRequestSource:
             return
         conn = self._connect()
         yielded = 0
-        after: tuple[str, int] | None = None
+        cursor = after
         try:
             while limit is None or yielded < limit:
                 wanted = min(self.batch_size, limit - yielded) if limit is not None else self.batch_size
-                ids = self._fetch_id_batch(conn, start=start, end=end, limit=wanted, after=after)
+                ids = self._fetch_id_batch(conn, start=start, end=end, limit=wanted, after=cursor)
                 if not ids:
                     break
-                after = (ids[-1][1], ids[-1][0])
+                cursor = (ids[-1][1], ids[-1][0])
                 rows = self._fetch_rows(
                     conn,
                     [item[0] for item in ids],

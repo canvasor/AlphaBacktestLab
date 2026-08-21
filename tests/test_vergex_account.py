@@ -51,6 +51,40 @@ def open_action(*, fraction: float = 1.0) -> VergexAction:
 
 
 class VergexPortfolioAccountTest(unittest.TestCase):
+    def test_state_round_trip_preserves_pending_execution_and_accounting(self):
+        config = PortfolioConfig(
+            fee_bps=0,
+            slippage_bps=0,
+            execution_timeframe="5m",
+            risk_fraction=0.01,
+        )
+        account = PortfolioAccount(config)
+        decision_at = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+        account.submit(
+            open_action(),
+            decision_at=decision_at,
+            decision_id="restart",
+            sequence=0,
+        )
+
+        restored = PortfolioAccount.from_state_dict(
+            account.state_dict(), expected_config=config
+        )
+        for current in (account, restored):
+            current.advance(
+                completed_bars=(bar(5, low=99.5),),
+                mark_prices={"BTCUSDT": 100},
+                as_of=datetime(2026, 1, 1, 0, 6, tzinfo=UTC),
+            )
+            current.advance(
+                completed_bars=(bar(10, high=103, low=100),),
+                mark_prices={"BTCUSDT": 102},
+                as_of=datetime(2026, 1, 1, 0, 11, tzinfo=UTC),
+            )
+
+        self.assertEqual(account.state_dict(), restored.state_dict())
+        self.assertEqual("take_profit", restored.trades[0].exit_reason)
+
     def test_snapshot_position_order_does_not_depend_on_hashed_id(self):
         account = PortfolioAccount()
         opened = datetime(2026, 1, 1, tzinfo=UTC)
