@@ -512,7 +512,8 @@ class HugeIncreaseRegimeStrategy:
             )
         ):
             return None
-        volume_ratio = fast.candle.volume / float(fast.volume_sma20)
+        volume_average = float(fast.volume_sma20)
+        volume_ratio = fast.candle.volume / volume_average if volume_average > 0 else 0.0
         if self.config.require_volume and volume_ratio < self.config.volume_ratio:
             return None
         slow_gap_pct = abs(float(slow.ema20) - float(slow.ema50)) / slow.candle.close * 100

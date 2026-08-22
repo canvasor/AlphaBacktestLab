@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from alpha_backtest_lab.market import Candle, RollingMarketState, SymbolMarketSnapshot, TimeframeSnapshot
@@ -156,6 +157,23 @@ class VergexStrategyTest(unittest.TestCase):
         self.assertEqual("trend_pullback", action.reasoning)
         self.assertLess(action.stop_loss, symbol.current_price)
         self.assertGreater(action.take_profit, symbol.current_price)
+
+        zero_volume = replace(
+            symbol,
+            timeframes={
+                timeframe: TimeframeSnapshot(
+                    timeframe,
+                    tuple(replace(candle, volume=0) for candle in frame.candles),
+                )
+                for timeframe, frame in symbol.timeframes.items()
+            },
+        )
+        zero_snapshot = replace(snapshot, symbols={"BTCUSDT": zero_volume})
+        zero_market = RollingMarketState(decision_timeframe="5m")
+        zero_market.observe(zero_snapshot, zero_snapshot.market_time)
+        self.assertEqual(
+            (), HugeIncreaseRegimeStrategy().decide(zero_snapshot, account, zero_market)
+        )
 
     def test_code_policy_does_not_route_unknown_agent_to_nexus(self):
         unknown = AgentProfile(
