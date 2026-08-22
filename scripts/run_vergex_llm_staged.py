@@ -22,11 +22,18 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run gated Vergex LLM batches: 10 schema decisions, then 30 additional."
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
-    parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
+    parser.add_argument(
+        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease")
+    )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
     parser.add_argument("--output-dir", default="reports/vergex_llm_stages")
     parser.add_argument("--cache-dir", default="/tmp/vergex_llm_stages")
+    parser.add_argument(
+        "--research-development-only",
+        action="store_true",
+        help="Run both stages before the frozen OOS boundary and keep results research-only.",
+    )
     parser.add_argument("--stage1-decisions", type=int, default=10)
     parser.add_argument("--stage2-additional-decisions", type=int, default=30)
     parser.add_argument("--max-output-tokens", type=int, default=1024)
@@ -251,6 +258,8 @@ def _build_batch_command(
     ]
     if args.external_audit:
         command.extend(["--external-audit", args.external_audit])
+    if args.research_development_only:
+        command.append("--research-development-only")
     return command
 
 

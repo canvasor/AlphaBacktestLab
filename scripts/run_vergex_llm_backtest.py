@@ -44,7 +44,11 @@ from alpha_backtest_lab.vergex.llm import (
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
-from alpha_backtest_lab.vergex.strategy import Ai500StrategyConfig, NexusStrategyConfig
+from alpha_backtest_lab.vergex.strategy import (
+    Ai500StrategyConfig,
+    HugeIncreaseStrategyConfig,
+    NexusStrategyConfig,
+)
 from alpha_backtest_lab.vergex.walkforward import account_config
 
 
@@ -56,7 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run a Vergex LLM-only counterfactual on a frozen walk-forward OOS window."
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
-    parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
+    parser.add_argument(
+        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease")
+    )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
     research = parser.add_mutually_exclusive_group()
@@ -295,11 +301,13 @@ def main() -> int:
 
 
 def _strategy_config(agent: str, parameters: dict[str, Any]):
-    return (
-        Ai500StrategyConfig(**parameters)
-        if agent == "ai500"
-        else NexusStrategyConfig(**parameters)
-    )
+    if agent == "ai500":
+        return Ai500StrategyConfig(**parameters)
+    if agent == "Nexus":
+        return NexusStrategyConfig(**parameters)
+    if agent == "hugeincrease":
+        return HugeIncreaseStrategyConfig(**parameters)
+    raise ValueError(f"unsupported Vergex LLM agent: {agent}")
 
 
 def _resolve_window(

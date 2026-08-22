@@ -20,6 +20,7 @@ class VergexLlmStagedTest(unittest.TestCase):
             agent="Nexus",
             walkforward_report="nexus.json",
             external_audit="external.json",
+            research_development_only=True,
             max_output_tokens=1024,
             max_estimated_prompt_tokens=10_000,
             llm_thinking_mode="disabled",
@@ -43,6 +44,7 @@ class VergexLlmStagedTest(unittest.TestCase):
             command[command.index("--llm-strategy-version") + 1],
         )
         self.assertEqual("external.json", command[command.index("--external-audit") + 1])
+        self.assertIn("--research-development-only", command)
 
     def test_schema_and_open_gates(self):
         report = sample_report()

@@ -13,7 +13,13 @@ from scripts.run_vergex_llm_backtest import (
     _model_identity_gate,
     _prompt_data_gate_for_window,
     _resolve_window,
+    _strategy_config,
     build_parser,
+)
+from alpha_backtest_lab.vergex.strategy import (
+    Ai500StrategyConfig,
+    HugeIncreaseStrategyConfig,
+    NexusStrategyConfig,
 )
 
 
@@ -63,6 +69,15 @@ class VergexLlmBacktestTest(unittest.TestCase):
                         "--research-development-only",
                     ]
                 )
+
+    def test_strategy_config_is_explicit_for_each_supported_agent(self):
+        self.assertIsInstance(_strategy_config("ai500", {}), Ai500StrategyConfig)
+        self.assertIsInstance(_strategy_config("Nexus", {}), NexusStrategyConfig)
+        self.assertIsInstance(
+            _strategy_config("hugeincrease", {}), HugeIncreaseStrategyConfig
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported Vergex LLM agent"):
+            _strategy_config("static", {})
 
     def test_research_data_gate_uses_observed_window(self):
         frozen = {"passed": True, "checks": {"requests_present": True}}
