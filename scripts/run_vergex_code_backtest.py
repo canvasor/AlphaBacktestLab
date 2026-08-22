@@ -47,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease")
     )
     parser.add_argument("--walkforward-report", required=True)
+    parser.add_argument(
+        "--research-development-only",
+        action="store_true",
+        help="Replay only development_start through development_end and remain research-only.",
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int)
     parser.add_argument("--max-bars-per-series", type=int, default=512)
@@ -70,6 +75,9 @@ def main() -> int:
     profile = get_agent_profile(args.agent)
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     portfolio = account_config(profile, strategy)
+    window = _resolve_window(
+        frozen, research_development_only=args.research_development_only
+    )
     if args.preflight:
         print(
             json.dumps(
@@ -77,6 +85,7 @@ def main() -> int:
                     "mode": "code",
                     "agent": args.agent,
                     "walkforward_report": args.walkforward_report,
+                    "window": window,
                     "oos_start": frozen["split"]["oos_start"],
                     "oos_end": frozen["split"]["oos_end"],
                     "versions": frozen["versions"],
@@ -95,8 +104,8 @@ def main() -> int:
     policy = make_policy(profile, strategy)
     requests = _with_progress(
         source.iter_requests(
-            start=str(frozen["split"]["oos_start"]),
-            end=str(frozen["split"]["oos_end"]),
+            start=window["start"],
+            end=window["end"],
         ),
         every=args.progress_every,
     )
@@ -110,12 +119,20 @@ def main() -> int:
         max_decisions=args.max_decisions,
     )
     body = result.to_dict(args.include_equity_curve)
+    prompt_data_gate = _prompt_data_gate_for_window(
+        body["data"],
+        frozen_versions=tuple(frozen["versions"]),
+        frozen_gate=frozen["data_gate"],
+        deployment_eligible=bool(window["deployment_eligible"]),
+    )
     gate = evaluate_candidate_gate(
         candidate="code",
         account=body["accounts"]["code"],
         policy=body["policies"]["code"],
-        prompt_data_gate=frozen["data_gate"],
+        prompt_data_gate=prompt_data_gate,
     )
+    if not window["deployment_eligible"]:
+        gate = _force_research_only_gate(gate)
     report = {
         "schema_version": 1,
         "run": {
@@ -124,6 +141,7 @@ def main() -> int:
             "git_dirty": _git_dirty(),
             "agent": args.agent,
             "mode": "code",
+            "window": window,
             "max_decisions": args.max_decisions,
             "source_db_mode": "read-only/query-only; keyset body batches <= 8",
             "walkforward_report": args.walkforward_report,
@@ -167,6 +185,74 @@ def _strategy_config(agent: str, parameters: dict[str, object]):
     if agent == "hugeincrease":
         return HugeIncreaseStrategyConfig(**parameters)
     raise ValueError(f"unsupported Vergex agent: {agent}")
+
+
+def _resolve_window(
+    frozen: dict[str, object], *, research_development_only: bool
+) -> dict[str, object]:
+    split = frozen["split"]
+    if research_development_only:
+        start = split.get("development_start")
+        end = split.get("development_end")
+        if not isinstance(start, str) or not start:
+            raise SystemExit("walk-forward report has no development_start for research")
+        if not isinstance(end, str) or not end:
+            raise SystemExit(
+                "walk-forward report has no development_end for isolated research"
+            )
+        return {
+            "kind": "development_research",
+            "start": start,
+            "end": end,
+            "deployment_eligible": False,
+        }
+    return {
+        "kind": "frozen_oos",
+        "start": str(split["oos_start"]),
+        "end": str(split["oos_end"]),
+        "deployment_eligible": True,
+    }
+
+
+def _prompt_data_gate_for_window(
+    data: dict[str, object],
+    *,
+    frozen_versions: tuple[str, ...],
+    frozen_gate: dict[str, object],
+    deployment_eligible: bool,
+) -> dict[str, object]:
+    if deployment_eligible:
+        return frozen_gate
+    records = data.get("versions", {})
+    seen = sum(
+        int(records.get(version, {}).get("requests_seen", 0))
+        for version in frozen_versions
+    )
+    accepted = sum(
+        int(records.get(version, {}).get("requests_accepted", 0))
+        for version in frozen_versions
+    )
+    ratio = accepted / seen if seen else 0.0
+    checks = {"requests_present": seen > 0, "parse_ratio": ratio >= 0.98}
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "accepted_requests": accepted,
+        "selected_version_requests": seen,
+        "parse_ratio": ratio,
+        "minimum_parse_ratio": 0.98,
+    }
+
+
+def _force_research_only_gate(gate: dict[str, object]) -> dict[str, object]:
+    checks = {**gate["checks"], "frozen_oos_window": False}
+    return {
+        **gate,
+        "passed": False,
+        "checks": checks,
+        "research_only": True,
+        "diagnostic_checks_without_window_passed": all(gate["checks"].values()),
+    }
 
 
 def _validate_args(args: argparse.Namespace) -> None:
