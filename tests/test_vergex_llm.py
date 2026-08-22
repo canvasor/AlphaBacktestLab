@@ -215,6 +215,17 @@ class VergexLlmTest(unittest.TestCase):
             functions["close_position"]["parameters"]["properties"]["symbol"]["enum"],
         )
 
+    def test_tool_schema_removes_open_actions_while_account_is_managed(self):
+        tools = action_tools(
+            HUGEINCREASE_PROFILE,
+            candidate_symbols={"INUSDT"},
+            position_symbols={"BILLUSDT"},
+            allow_open=False,
+        )
+
+        names = {tool["function"]["name"] for tool in tools}
+        self.assertEqual({"watch", "hold", "close_position"}, names)
+
     def test_compact_prompt_uses_simulated_account_and_completed_market(self):
         snapshot = parse_vergex_prompt(request(prompt()))
         market = RollingMarketState(

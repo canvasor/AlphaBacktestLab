@@ -124,6 +124,7 @@ class VergexLlmPolicy:
                 self.profile,
                 candidate_symbols=candidate_symbols,
                 position_symbols=position_symbols,
+                allow_open=not account.positions and not account.pending_orders,
             )
             estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
             self._counters["estimated_prompt_tokens_total"] += estimated
@@ -450,6 +451,7 @@ def action_tools(
     *,
     candidate_symbols: set[str] | frozenset[str] | None = None,
     position_symbols: set[str] | frozenset[str] | None = None,
+    allow_open: bool = True,
 ) -> list[dict[str, Any]]:
     candidate_values = _normalized_symbols(candidate_symbols)
     managed_values = _normalized_symbols(
@@ -474,21 +476,24 @@ def action_tools(
             {**managed_symbol, **side},
             ["symbol", "side"],
         ),
-        _tool(
-            "open_long",
-            "Open one managed-risk long position.",
-            {
-                **candidate_symbol,
-                "leverage": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": int(profile.max_position_leverage),
-                },
-            },
-            ["symbol", "leverage"],
-        ),
     ]
-    if not profile.long_only:
+    if allow_open:
+        tools.append(
+            _tool(
+                "open_long",
+                "Open one managed-risk long position.",
+                {
+                    **candidate_symbol,
+                    "leverage": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": int(profile.max_position_leverage),
+                    },
+                },
+                ["symbol", "leverage"],
+            )
+        )
+    if allow_open and not profile.long_only:
         tools.append(
             _tool(
                 "open_short",
