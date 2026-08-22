@@ -29,6 +29,10 @@ _TIMEFRAME_RE = re.compile(
     re.IGNORECASE,
 )
 _SCORE_RE = re.compile(r"AI500 Smart Score\s*\(Score\s+([-+0-9.eE]+)\)", re.IGNORECASE)
+_SIGNAL_SOURCES_RE = re.compile(r"(?mi)^\*\*Signal Sources\*\*:\s*(.+?)\s*$")
+_SIGNAL_FLOW_RE = re.compile(
+    r"\bFlow\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*([KMB]?)\b", re.IGNORECASE
+)
 _CURRENT_PRICE_RE = re.compile(r"(?mi)^-\s*Current Price:\s*([-+0-9.eE]+)\s*$")
 _MIN_ORDER_RE = re.compile(
     r"(?mi)^\*\*Min Order Size\*\*:\s*([-+0-9.eE]+)\s+USDT"
@@ -134,6 +138,9 @@ def _parse_symbol(
     market_time: datetime,
 ) -> VergexSymbolSnapshot:
     score = _optional_float_match(_SCORE_RE, section)
+    signal_match = _SIGNAL_SOURCES_RE.search(section)
+    signal_sources = signal_match.group(1).strip() if signal_match else None
+    signal_flow = _signal_flow_value(signal_sources)
     current_price = _required_float_match(_CURRENT_PRICE_RE, section, "missing_current_price")
     min_order_match = _MIN_ORDER_RE.search(section)
     min_notional = _strict_float(min_order_match.group(1), "invalid_min_order") if min_order_match else None
@@ -201,6 +208,8 @@ def _parse_symbol(
         timeframes=timeframes,
         metadata={
             "ohlc_rounding_repairs": rounding_repairs,
+            "signal_sources": signal_sources,
+            "signal_flow_usd": signal_flow,
             "open_interest_notional": oi_notional,
             "open_interest_changes_pct": oi_changes,
             "institution_netflow": netflow,
@@ -417,6 +426,19 @@ def _strict_float(value: str, code: str) -> float:
     if not math.isfinite(parsed):
         raise VergexPromptError(code, str(value))
     return parsed
+
+
+def _signal_flow_value(value: str | None) -> float | None:
+    if value is None:
+        return None
+    match = _SIGNAL_FLOW_RE.search(value)
+    if not match:
+        return None
+    number = _strict_float(match.group(1), "invalid_signal_flow")
+    multiplier = {"": 1.0, "K": 1_000.0, "M": 1_000_000.0, "B": 1_000_000_000.0}[
+        match.group(2).upper()
+    ]
+    return number * multiplier
 
 
 def _optional_table_float(value: str | None) -> float | None:

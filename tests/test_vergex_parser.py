@@ -98,6 +98,19 @@ class VergexParserTest(unittest.TestCase):
         self.assertEqual("hugeincrease", snapshot.agent_name)
         self.assertEqual({"5m", "15m", "1h"}, set(snapshot.symbols["BTCUSDT"].timeframes))
 
+    def test_parses_highoi_signal_flow_with_its_own_profile(self):
+        rendered = prompt().replace(
+            "AI500 Smart Score (Score 63.8)", "Netflow Top (Flow 14.39M)"
+        )
+        snapshot = parse_vergex_prompt(request(rendered, agent="highoi"))
+        market = snapshot.symbols["BTCUSDT"]
+
+        self.assertEqual("highoi", snapshot.agent_name)
+        self.assertIsNone(market.ai500_score)
+        self.assertEqual("Netflow Top (Flow 14.39M)", market.metadata["signal_sources"])
+        self.assertEqual(14_390_000, market.metadata["signal_flow_usd"])
+        self.assertEqual({"5m", "15m", "1h"}, set(market.timeframes))
+
     def test_rejects_future_closed_bar(self):
         with self.assertRaisesRegex(VergexPromptError, "future_closed_candle"):
             parse_vergex_prompt(request(prompt(candle_time="01-01 00:00")))

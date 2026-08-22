@@ -6,7 +6,7 @@ from alpha_backtest_lab.capture import CapturedRequestSource
 
 
 class VergexRequestSource(CapturedRequestSource):
-    SUPPORTED_AGENTS = frozenset({"ai500", "Nexus", "hugeincrease"})
+    SUPPORTED_AGENTS = frozenset({"ai500", "Nexus", "hugeincrease", "highoi"})
 
     def __init__(
         self,
