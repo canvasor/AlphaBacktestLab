@@ -33,7 +33,7 @@ from .compact_prompt import (
 from .models import AgentProfile, VergexSnapshot
 
 
-VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v2"
+VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v3"
 VERGEX_LLM_STRATEGY_V1 = "vergex-llm-strategy-v1"
 VERGEX_LLM_STRATEGY_V2 = "vergex-llm-strategy-v2"
 VERGEX_LLM_STRATEGY_VERSIONS = (
@@ -118,7 +118,13 @@ class VergexLlmPolicy:
                 self.profile, self.config_value.strategy_version
             )
             user_prompt = self.prompt_builder.render_payload(payload)
-            tools = action_tools(self.profile)
+            candidate_symbols = set(snapshot.symbols) - set(snapshot.excluded_symbols)
+            position_symbols = {position.symbol for position in account.positions}
+            tools = action_tools(
+                self.profile,
+                candidate_symbols=candidate_symbols,
+                position_symbols=position_symbols,
+            )
             estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
             self._counters["estimated_prompt_tokens_total"] += estimated
             self._counters["prompt_chars_total"] += len(system_prompt) + len(user_prompt)
@@ -181,7 +187,7 @@ class VergexLlmPolicy:
             for action in actions:
                 validate_action_context(
                     action,
-                    candidate_symbols=set(snapshot.symbols) - set(snapshot.excluded_symbols),
+                    candidate_symbols=candidate_symbols,
                     positions={
                         position.position_id: (position.symbol, position.side)
                         for position in account.positions
@@ -369,6 +375,9 @@ def compact_system_prompt(
         f"{strategy} "
         "When evidence is weak call watch. When a displayed position remains valid call hold; "
         "otherwise call close_position with its exact id. For an entry call exactly one open tool. "
+        "Only `symbols` entries with `eligible:true` are entry/watch candidates; an account order "
+        "does not make its symbol eligible. If a pending-order symbol is omitted from `symbols`, "
+        "do not call a symbol action for it. "
         "Position size, stop and target are set by deterministic risk controls after your decision. "
         "Return tool calls only and never invent symbols, position ids or order ids."
     )
@@ -436,22 +445,40 @@ def _v2_market_ready(payload: dict[str, Any], profile: AgentProfile) -> bool:
     return False
 
 
-def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:
-    symbol = {"symbol": {"type": "string", "description": "Exact displayed symbol"}}
+def action_tools(
+    profile: AgentProfile,
+    *,
+    candidate_symbols: set[str] | frozenset[str] | None = None,
+    position_symbols: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    candidate_values = _normalized_symbols(candidate_symbols)
+    managed_values = _normalized_symbols(
+        None
+        if candidate_symbols is None and position_symbols is None
+        else set(candidate_symbols or ()) | set(position_symbols or ())
+    )
+    candidate_symbol = {
+        "symbol": _symbol_schema(candidate_values, "Exact eligible symbol")
+    }
+    managed_symbol = {
+        "symbol": _symbol_schema(
+            managed_values, "Exact eligible or existing-position symbol"
+        )
+    }
     side = {"side": {"type": "string", "enum": ["LONG", "SHORT"]}}
     tools = [
-        _tool("watch", "Do not trade this decision.", symbol, ["symbol"]),
+        _tool("watch", "Do not trade this decision.", candidate_symbol, ["symbol"]),
         _tool(
             "hold",
             "Keep an existing position unchanged.",
-            {**symbol, **side},
+            {**managed_symbol, **side},
             ["symbol", "side"],
         ),
         _tool(
             "open_long",
             "Open one managed-risk long position.",
             {
-                **symbol,
+                **candidate_symbol,
                 "leverage": {
                     "type": "integer",
                     "minimum": 1,
@@ -467,7 +494,7 @@ def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:
                 "open_short",
                 "Open one managed-risk short position.",
                 {
-                    **symbol,
+                    **candidate_symbol,
                     "leverage": {
                         "type": "integer",
                         "minimum": 1,
@@ -482,7 +509,7 @@ def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:
             "close_position",
             "Close an existing position completely.",
             {
-                **symbol,
+                **managed_symbol,
                 **side,
                 "position_id": {"type": "string"},
             },
@@ -490,6 +517,21 @@ def action_tools(profile: AgentProfile) -> list[dict[str, Any]]:
         )
     )
     return tools
+
+
+def _normalized_symbols(
+    symbols: set[str] | frozenset[str] | None,
+) -> list[str] | None:
+    if symbols is None:
+        return None
+    return sorted({str(symbol).upper() for symbol in symbols})
+
+
+def _symbol_schema(values: list[str] | None, description: str) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string", "description": description}
+    if values:
+        schema["enum"] = values
+    return schema
 
 
 def _tool(

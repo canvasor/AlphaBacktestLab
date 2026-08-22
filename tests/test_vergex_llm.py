@@ -18,6 +18,7 @@ from alpha_backtest_lab.vergex.llm import (
     VergexLlmConfig,
     VergexLlmPolicy,
     _v2_market_ready,
+    action_tools,
     compact_system_prompt,
 )
 from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
@@ -73,6 +74,7 @@ class VergexLlmTest(unittest.TestCase):
 
         self.assertIn("classify the 1h market as trend or range", prompt_text)
         self.assertIn("symmetrically to long and short", prompt_text)
+        self.assertIn("account order", prompt_text)
         self.assertNotIn("Never open short", prompt_text)
         with self.assertRaisesRegex(ValueError, "not defined"):
             compact_system_prompt(HUGEINCREASE_PROFILE, VERGEX_LLM_STRATEGY_V2)
@@ -192,6 +194,27 @@ class VergexLlmTest(unittest.TestCase):
         self.assertEqual("watch", post.call_args.kwargs["json"]["tools"][0]["function"]["name"])
         self.assertFalse(post.call_args.kwargs["json"]["think"])
 
+    def test_policy_tool_schema_enumerates_only_current_context_symbols(self):
+        tools = action_tools(
+            HUGEINCREASE_PROFILE,
+            candidate_symbols={"INUSDT", "BEATUSDT"},
+            position_symbols={"OLDUSDT"},
+        )
+        functions = {tool["function"]["name"]: tool["function"] for tool in tools}
+
+        self.assertEqual(
+            ["BEATUSDT", "INUSDT"],
+            functions["watch"]["parameters"]["properties"]["symbol"]["enum"],
+        )
+        self.assertEqual(
+            ["BEATUSDT", "INUSDT"],
+            functions["open_long"]["parameters"]["properties"]["symbol"]["enum"],
+        )
+        self.assertEqual(
+            ["BEATUSDT", "INUSDT", "OLDUSDT"],
+            functions["close_position"]["parameters"]["properties"]["symbol"]["enum"],
+        )
+
     def test_compact_prompt_uses_simulated_account_and_completed_market(self):
         snapshot = parse_vergex_prompt(request(prompt()))
         market = RollingMarketState(
@@ -245,6 +268,10 @@ class VergexLlmTest(unittest.TestCase):
         self.assertEqual(
             "open_long", post.call_args.kwargs["json"]["tools"][2]["function"]["name"]
         )
+        symbol_schema = post.call_args.kwargs["json"]["tools"][2]["function"][
+            "parameters"
+        ]["properties"]["symbol"]
+        self.assertEqual(["BTCUSDT"], symbol_schema["enum"])
 
     def test_excluded_symbol_is_an_invalid_llm_response(self):
         snapshot = market_snapshot(excluded=True)
