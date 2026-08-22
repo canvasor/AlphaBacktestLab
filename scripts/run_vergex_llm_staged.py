@@ -23,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument(
-        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease")
+        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease", "highoi")
     )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")

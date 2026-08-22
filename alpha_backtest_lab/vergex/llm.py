@@ -367,6 +367,15 @@ def compact_system_prompt(
             "the midpoint. Apply every rule symmetrically to long and short. Candidate presence is "
             "an upstream filter, not proof that price must continue rising."
         )
+    elif profile.agent_name == "highoi":
+        strategy = (
+            "Trade only completed-candle trend pullbacks: establish the 1h trend, require a 15m "
+            "pullback that holds the trend, then require 5m momentum to resume. `signal_flow` is "
+            "the captured Netflow Top value in USD and is a directional upstream filter: positive "
+            "flow permits only a long and negative flow permits only a short. Missing, weak or "
+            "price-conflicting flow means watch. Open-interest changes, when present, are optional "
+            "confirmation and must never override price trend. Apply the price rules symmetrically."
+        )
     else:
         raise ValueError(f"unsupported Vergex LLM profile: {profile.agent_name}")
     return (

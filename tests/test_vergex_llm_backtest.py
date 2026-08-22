@@ -18,6 +18,7 @@ from scripts.run_vergex_llm_backtest import (
 )
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
+    HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
 )
@@ -91,6 +92,7 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertIsInstance(
             _strategy_config("hugeincrease", {}), HugeIncreaseStrategyConfig
         )
+        self.assertIsInstance(_strategy_config("highoi", {}), HighOiStrategyConfig)
         with self.assertRaisesRegex(ValueError, "unsupported Vergex LLM agent"):
             _strategy_config("static", {})
 

@@ -111,7 +111,7 @@ class VergexCompactPromptBuilder:
                 -self.config.recent_decision_bars :
             ]
             metadata = source.metadata
-            symbols[symbol] = {
+            symbol_payload = {
                 "eligible": symbol not in snapshot.excluded_symbols,
                 "px": _number(source.current_price),
                 "score": _number(source.ai500_score),
@@ -124,6 +124,11 @@ class VergexCompactPromptBuilder:
                 "tf": frames,
                 "recent": [_candle_row(candle) for candle in recent],
             }
+            if profile.agent_name == "highoi":
+                symbol_payload["signal_flow"] = _number(
+                    metadata.get("signal_flow_usd")
+                )
+            symbols[symbol] = symbol_payload
         return {
             "v": COMPACT_PROMPT_VERSION,
             "agent": profile.agent_name,

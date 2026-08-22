@@ -14,6 +14,21 @@ from scripts.run_vergex_llm_staged import (
 
 
 class VergexLlmStagedTest(unittest.TestCase):
+    def test_parser_accepts_highoi(self):
+        from scripts.run_vergex_llm_staged import build_parser
+
+        args = build_parser().parse_args(
+            [
+                "--agent",
+                "highoi",
+                "--walkforward-report",
+                "highoi.json",
+                "--execute-llm",
+            ]
+        )
+
+        self.assertEqual("highoi", args.agent)
+
     def test_batch_command_preserves_agent_report_and_budget(self):
         args = Namespace(
             db="capture.sqlite",

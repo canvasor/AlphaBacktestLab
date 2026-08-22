@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from alpha_backtest_lab.vergex.llm import (
 from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
 from alpha_backtest_lab.vergex.profiles import (
     AI500_PROFILE,
+    HIGHOI_PROFILE,
     HUGEINCREASE_PROFILE,
     NEXUS_PROFILE,
 )
@@ -78,6 +80,16 @@ class VergexLlmTest(unittest.TestCase):
         self.assertNotIn("Never open short", prompt_text)
         with self.assertRaisesRegex(ValueError, "not defined"):
             compact_system_prompt(HUGEINCREASE_PROFILE, VERGEX_LLM_STRATEGY_V2)
+
+    def test_highoi_prompt_uses_captured_flow_and_v2_fails_closed(self):
+        prompt_text = compact_system_prompt(HIGHOI_PROFILE)
+
+        self.assertIn("`signal_flow`", prompt_text)
+        self.assertIn("positive flow permits only a long", prompt_text)
+        self.assertIn("negative flow permits only a short", prompt_text)
+        self.assertIn("Open-interest changes", prompt_text)
+        with self.assertRaisesRegex(ValueError, "not defined"):
+            compact_system_prompt(HIGHOI_PROFILE, VERGEX_LLM_STRATEGY_V2)
 
     def test_policy_config_records_strategy_and_prompt_versions(self):
         provider = OllamaCloudProvider(
@@ -246,6 +258,21 @@ class VergexLlmTest(unittest.TestCase):
         self.assertNotIn("Initial Balance", rendered)
         self.assertNotIn("Performance Statistics", rendered)
         self.assertIn('"t":"2026-01-01T00:00:00+00:00"', rendered)
+
+        highoi_symbol = replace(
+            snapshot.symbols["BTCUSDT"],
+            metadata={"signal_flow_usd": 14_390_000.0},
+        )
+        highoi_snapshot = replace(
+            snapshot,
+            agent_name="highoi",
+            symbols={"BTCUSDT": highoi_symbol},
+        )
+        highoi_rendered = VergexCompactPromptBuilder().render(
+            highoi_snapshot, account, market, HIGHOI_PROFILE
+        )
+        self.assertIn('"signal_flow":14390000.0', highoi_rendered)
+        self.assertNotIn('"signal_flow"', rendered)
 
     def test_policy_replaces_model_sizing_with_bounded_atr_risk(self):
         snapshot = market_snapshot()
