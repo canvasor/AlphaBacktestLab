@@ -69,6 +69,24 @@ class HugeIncreaseStrategyConfig:
     require_volume: bool = True
 
 
+@dataclass(frozen=True)
+class HighOiStrategyConfig:
+    trend_gap_min_pct: float = 0.2
+    pullback_atr_multiple: float = 0.75
+    minimum_signal_flow_usd: float = 1_000_000.0
+    minimum_oi_change_pct: float = 0.0
+    volume_ratio: float = 1.0
+    atr_stop_multiple: float = 1.0
+    reward_risk: float = 2.0
+    leverage: float = 3.0
+    risk_fraction: float = 0.005
+    risk_sizing_buffer: float = 0.95
+    max_notional_fraction: float = 0.5
+    use_signal_flow: bool = True
+    require_oi_confirmation: bool = False
+    require_volume: bool = False
+
+
 class VergexCodePolicy:
     name = "code"
 
@@ -79,6 +97,7 @@ class VergexCodePolicy:
         ai500_config: Ai500StrategyConfig | None = None,
         nexus_config: NexusStrategyConfig | None = None,
         hugeincrease_config: HugeIncreaseStrategyConfig | None = None,
+        highoi_config: HighOiStrategyConfig | None = None,
     ) -> None:
         self.profile = profile
         if profile.agent_name == "ai500":
@@ -86,11 +105,14 @@ class VergexCodePolicy:
                 Ai500ReversalStrategy
                 | NexusTrendStrategy
                 | HugeIncreaseRegimeStrategy
+                | HighOiNetflowTrendStrategy
             ) = Ai500ReversalStrategy(ai500_config)
         elif profile.agent_name == "Nexus":
             self.strategy = NexusTrendStrategy(nexus_config)
         elif profile.agent_name == "hugeincrease":
             self.strategy = HugeIncreaseRegimeStrategy(hugeincrease_config)
+        elif profile.agent_name == "highoi":
+            self.strategy = HighOiNetflowTrendStrategy(highoi_config)
         else:
             raise ValueError(f"unsupported Vergex code policy: {profile.agent_name}")
         self._counters: Counter[str] = Counter()
@@ -580,6 +602,7 @@ class HugeIncreaseRegimeStrategy:
             return "short", "range_edge", volume_ratio
         return None
 
+
     def _entry(
         self,
         *,
@@ -675,6 +698,211 @@ class HugeIncreaseRegimeStrategy:
                     reasoning="1h_reverse_momentum",
                 )
         return None
+
+
+class HighOiNetflowTrendStrategy:
+    """Trade completed-candle trend pullbacks confirmed by captured netflow."""
+
+    def __init__(self, config: HighOiStrategyConfig | None = None) -> None:
+        self.config = config or HighOiStrategyConfig()
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        dataset = market.to_dataset()
+        if account.pending_orders:
+            return ()
+        exit_action = HugeIncreaseRegimeStrategy._exit(account, dataset)
+        if exit_action is not None:
+            return (exit_action,)
+        held = {position.symbol for position in account.positions}
+        candidates: list[tuple[float, str, str]] = []
+        for symbol in sorted(snapshot.symbols):
+            if symbol in held or symbol in snapshot.excluded_symbols:
+                continue
+            signal = self._signal(snapshot.symbols[symbol], dataset)
+            if signal is not None:
+                side, strength = signal
+                candidates.append((strength, symbol, side))
+        if not candidates:
+            return ()
+        _strength, symbol, side = max(candidates)
+        action = self._entry(
+            symbol=symbol,
+            side=side,
+            snapshot=snapshot.symbols[symbol],
+            dataset=dataset,
+            account=account,
+        )
+        return (action,) if action is not None else ()
+
+    def _signal(
+        self, snapshot: VergexSymbolSnapshot, dataset: MarketDataset
+    ) -> tuple[str, float] | None:
+        symbol = snapshot.symbol
+        five = build_features(dataset.series(symbol, "5m"))
+        fifteen = build_features(dataset.series(symbol, "15m"))
+        hourly = build_features(dataset.series(symbol, "1h"))
+        if min(len(five), len(fifteen), len(hourly)) < 2:
+            return None
+        fast = five[-1]
+        fast_previous = five[-2]
+        medium = fifteen[-1]
+        slow = hourly[-1]
+        if any(
+            value is None
+            for value in (
+                fast.volume_sma20,
+                medium.ema20,
+                medium.atr14,
+                slow.ema20,
+                slow.ema20_previous,
+                slow.ema50,
+            )
+        ):
+            return None
+        volume_average = float(fast.volume_sma20)
+        volume_ratio = fast.candle.volume / volume_average if volume_average > 0 else 0.0
+        if self.config.require_volume and volume_ratio < self.config.volume_ratio:
+            return None
+        flow_value = snapshot.metadata.get("signal_flow_usd")
+        flow = float(flow_value) if isinstance(flow_value, (int, float)) else None
+        if self.config.use_signal_flow and (
+            flow is None or abs(flow) < self.config.minimum_signal_flow_usd
+        ):
+            return None
+        allowed_side = (
+            "long"
+            if flow is not None and flow > 0
+            else "short" if flow is not None and flow < 0 else None
+        )
+        slow_gap_pct = (
+            abs(float(slow.ema20) - float(slow.ema50)) / slow.candle.close * 100
+        )
+        if slow_gap_pct < self.config.trend_gap_min_pct:
+            return None
+        long_trend = (
+            float(slow.ema20) > float(slow.ema50)
+            and float(slow.ema20) > float(slow.ema20_previous)
+            and slow.candle.close > float(slow.ema20)
+        )
+        short_trend = (
+            float(slow.ema20) < float(slow.ema50)
+            and float(slow.ema20) < float(slow.ema20_previous)
+            and slow.candle.close < float(slow.ema20)
+        )
+        pullback_distance = self.config.pullback_atr_multiple * float(medium.atr14)
+        bullish_fast = (
+            fast.candle.close > fast.candle.open
+            and fast.candle.close > fast_previous.candle.close
+        )
+        bearish_fast = (
+            fast.candle.close < fast.candle.open
+            and fast.candle.close < fast_previous.candle.close
+        )
+        if (
+            long_trend
+            and allowed_side in (None, "long")
+            and medium.candle.low <= float(medium.ema20) + pullback_distance
+            and medium.candle.close >= float(medium.ema20)
+            and bullish_fast
+            and self._oi_confirms(snapshot, "long")
+        ):
+            return "long", self._strength(slow_gap_pct, volume_ratio, flow)
+        if (
+            short_trend
+            and allowed_side in (None, "short")
+            and medium.candle.high >= float(medium.ema20) - pullback_distance
+            and medium.candle.close <= float(medium.ema20)
+            and bearish_fast
+            and self._oi_confirms(snapshot, "short")
+        ):
+            return "short", self._strength(slow_gap_pct, volume_ratio, flow)
+        return None
+
+    def _oi_confirms(self, snapshot: VergexSymbolSnapshot, side: str) -> bool:
+        if not self.config.require_oi_confirmation:
+            return True
+        values = snapshot.metadata.get("open_interest_changes_pct")
+        if not isinstance(values, dict):
+            return False
+        changes = [
+            float(values[key])
+            for key in ("15M", "1H", "4H")
+            if isinstance(values.get(key), (int, float))
+        ]
+        if not changes:
+            return False
+        threshold = self.config.minimum_oi_change_pct
+        return max(changes) >= threshold if side == "long" else min(changes) <= -threshold
+
+    @staticmethod
+    def _strength(slow_gap_pct: float, volume_ratio: float, flow: float | None) -> float:
+        flow_score = math.log10(1.0 + abs(flow or 0.0) / 1_000_000.0)
+        return slow_gap_pct + volume_ratio + flow_score
+
+    def _entry(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        snapshot: VergexSymbolSnapshot,
+        dataset: MarketDataset,
+        account: PortfolioSnapshot,
+    ) -> VergexAction | None:
+        price = snapshot.current_price
+        features = build_features(dataset.series(symbol, "15m"))
+        if price is None or not features or features[-1].atr14 is None:
+            return None
+        atr = float(features[-1].atr14)
+        recent = dataset.series(symbol, "15m")[-4:]
+        if len(recent) < 2:
+            return None
+        if side == "long":
+            stop = min(
+                min(bar.low for bar in recent),
+                price - atr * self.config.atr_stop_multiple,
+            )
+            risk_distance = price - stop
+            target = price + risk_distance * self.config.reward_risk
+            name = "open_long"
+        else:
+            stop = max(
+                max(bar.high for bar in recent),
+                price + atr * self.config.atr_stop_multiple,
+            )
+            risk_distance = stop - price
+            target = price - risk_distance * self.config.reward_risk
+            name = "open_short"
+        quantity = _risk_quantity(
+            equity=account.equity,
+            price=price,
+            risk_distance=risk_distance,
+            risk_fraction=self.config.risk_fraction * self.config.risk_sizing_buffer,
+            max_notional_fraction=self.config.max_notional_fraction,
+        )
+        if (
+            target <= 0
+            or quantity <= 0
+            or price * quantity < (snapshot.min_order_notional or 0.0)
+        ):
+            return None
+        return VergexAction(
+            name=name,
+            call_id=f"code-{symbol}-netflow-trend-{side}",
+            symbol=symbol,
+            quantity=quantity,
+            quantity_type="COINS",
+            leverage=self.config.leverage,
+            stop_loss=stop,
+            take_profit=target,
+            confidence=75,
+            reasoning="netflow_trend_pullback",
+            take_profit_fraction=1.0,
+        )
 
 
 def _ai500_exit(account: PortfolioSnapshot, dataset: MarketDataset) -> VergexAction | None:

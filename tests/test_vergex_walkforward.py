@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
+    HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
 )
@@ -39,19 +40,25 @@ class VergexWalkForwardTest(unittest.TestCase):
         ai = strategy_candidates("ai500")
         nexus = strategy_candidates("Nexus")
         hugeincrease = strategy_candidates("hugeincrease")
+        highoi = strategy_candidates("highoi")
 
         self.assertEqual(3, len(ai))
         self.assertEqual(3, len(nexus))
         self.assertEqual(3, len(hugeincrease))
+        self.assertEqual(3, len(highoi))
         self.assertIsInstance(ai["balanced"], Ai500StrategyConfig)
         self.assertIsInstance(nexus["atr_1_0"], NexusStrategyConfig)
         self.assertIsInstance(hugeincrease["balanced"], HugeIncreaseStrategyConfig)
+        self.assertIsInstance(highoi["balanced"], HighOiStrategyConfig)
         self.assertFalse(ablation_configs(ai["balanced"])["without_rsi"].use_rsi)
         self.assertFalse(
             ablation_configs(nexus["atr_1_0"])["without_ema_slope"].require_ema_rising
         )
         self.assertFalse(
             ablation_configs(hugeincrease["balanced"])["without_trend"].use_trend
+        )
+        self.assertFalse(
+            ablation_configs(highoi["balanced"])["without_signal_flow"].use_signal_flow
         )
         self.assertEqual(2, execution_scenarios()["cost_2x_delay_2"].execution_delay_bars)
 

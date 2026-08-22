@@ -12,8 +12,13 @@ from alpha_backtest_lab.vergex.models import (
     VergexSnapshot,
     VergexSymbolSnapshot,
 )
-from alpha_backtest_lab.vergex.profiles import HUGEINCREASE_PROFILE, NEXUS_PROFILE
+from alpha_backtest_lab.vergex.profiles import (
+    HIGHOI_PROFILE,
+    HUGEINCREASE_PROFILE,
+    NEXUS_PROFILE,
+)
 from alpha_backtest_lab.vergex.strategy import (
+    HighOiNetflowTrendStrategy,
     HugeIncreaseRegimeStrategy,
     NexusTrendStrategy,
     VergexCodePolicy,
@@ -175,6 +180,36 @@ class VergexStrategyTest(unittest.TestCase):
             (), HugeIncreaseRegimeStrategy().decide(zero_snapshot, account, zero_market)
         )
 
+        highoi_symbol = replace(
+            symbol,
+            metadata={"signal_sources": ("Netflow Top",), "signal_flow_usd": 14_390_000.0},
+        )
+        highoi_snapshot = replace(
+            snapshot,
+            agent_name="highoi",
+            symbols={"BTCUSDT": highoi_symbol},
+        )
+        highoi_market = RollingMarketState(decision_timeframe="5m")
+        highoi_market.observe(highoi_snapshot, highoi_snapshot.market_time)
+
+        highoi_action = HighOiNetflowTrendStrategy().decide(
+            highoi_snapshot, account, highoi_market
+        )[0]
+
+        self.assertEqual("open_long", highoi_action.name)
+        self.assertEqual("netflow_trend_pullback", highoi_action.reasoning)
+        negative_flow = replace(
+            highoi_symbol, metadata={"signal_flow_usd": -14_390_000.0}
+        )
+        self.assertEqual(
+            (),
+            HighOiNetflowTrendStrategy().decide(
+                replace(highoi_snapshot, symbols={"BTCUSDT": negative_flow}),
+                account,
+                highoi_market,
+            ),
+        )
+
     def test_code_policy_does_not_route_unknown_agent_to_nexus(self):
         unknown = AgentProfile(
             agent_name="unknown",
@@ -192,6 +227,9 @@ class VergexStrategyTest(unittest.TestCase):
 
         self.assertEqual(
             "hugeincrease_regime_v1", VergexCodePolicy(HUGEINCREASE_PROFILE).config()["strategy"]
+        )
+        self.assertEqual(
+            "highoi_netflow_trend_v1", VergexCodePolicy(HIGHOI_PROFILE).config()["strategy"]
         )
 
 
