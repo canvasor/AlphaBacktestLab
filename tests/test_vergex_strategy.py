@@ -5,9 +5,18 @@ from datetime import UTC, datetime, timedelta
 
 from alpha_backtest_lab.market import Candle, RollingMarketState, SymbolMarketSnapshot, TimeframeSnapshot
 from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
-from alpha_backtest_lab.vergex.models import FormingPeriod, VergexSnapshot, VergexSymbolSnapshot
-from alpha_backtest_lab.vergex.profiles import NEXUS_PROFILE
-from alpha_backtest_lab.vergex.strategy import NexusTrendStrategy
+from alpha_backtest_lab.vergex.models import (
+    AgentProfile,
+    FormingPeriod,
+    VergexSnapshot,
+    VergexSymbolSnapshot,
+)
+from alpha_backtest_lab.vergex.profiles import HUGEINCREASE_PROFILE, NEXUS_PROFILE
+from alpha_backtest_lab.vergex.strategy import (
+    HugeIncreaseRegimeStrategy,
+    NexusTrendStrategy,
+    VergexCodePolicy,
+)
 
 
 class VergexStrategyTest(unittest.TestCase):
@@ -85,6 +94,87 @@ class VergexStrategyTest(unittest.TestCase):
         stop_risk = actions[0].quantity * (symbol.current_price - actions[0].stop_loss)
         self.assertAlmostEqual(47.5, stop_risk)
         self.assertEqual((), strategy.decide(snapshot, account, market))
+
+    def test_hugeincrease_enters_symmetric_trend_pullback(self):
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+
+        def series(timeframe: str, minutes: int, step: float) -> tuple[Candle, ...]:
+            return tuple(
+                Candle(
+                    symbol="BTCUSDT",
+                    timeframe=timeframe,
+                    timestamp=start + timedelta(minutes=minutes * index),
+                    open=100 + step * index - 0.2,
+                    high=100 + step * index + 0.5,
+                    low=100 + step * index - 0.6,
+                    close=100 + step * index,
+                    volume=100,
+                    observed_at=start + timedelta(hours=72),
+                    source_request_id=2,
+                )
+                for index in range(60)
+            )
+
+        five = series("5m", 5, 0.01)
+        fifteen = series("15m", 15, 0.1)
+        hourly = series("1h", 60, 0.4)
+        symbol = VergexSymbolSnapshot(
+            symbol="BTCUSDT",
+            current_price=106,
+            open_interest_latest=None,
+            open_interest_average=None,
+            funding_rate=None,
+            timeframes={
+                "5m": TimeframeSnapshot("5m", five),
+                "15m": TimeframeSnapshot("15m", fifteen),
+                "1h": TimeframeSnapshot("1h", hourly),
+            },
+            min_order_notional=10,
+        )
+        snapshot = VergexSnapshot(
+            request_id=2,
+            captured_at=start + timedelta(hours=72),
+            market_time=start + timedelta(hours=72),
+            agent_name="hugeincrease",
+            account={},
+            performance={},
+            positions=(),
+            open_orders=(),
+            symbols={"BTCUSDT": symbol},
+            excluded_symbols=frozenset(),
+            system_prompt_sha256="huge",
+            strategy_rule_sha256="regime",
+            tools_schema_sha256=None,
+        )
+        market = RollingMarketState(decision_timeframe="5m")
+        market.observe(snapshot, snapshot.market_time)
+        account = PortfolioAccount().snapshot(snapshot.market_time)
+
+        action = HugeIncreaseRegimeStrategy().decide(snapshot, account, market)[0]
+
+        self.assertEqual("open_long", action.name)
+        self.assertEqual("trend_pullback", action.reasoning)
+        self.assertLess(action.stop_loss, symbol.current_price)
+        self.assertGreater(action.take_profit, symbol.current_price)
+
+    def test_code_policy_does_not_route_unknown_agent_to_nexus(self):
+        unknown = AgentProfile(
+            agent_name="unknown",
+            decision_timeframe="5m",
+            required_timeframes=("5m",),
+            max_position_leverage=1,
+            max_account_leverage=1,
+            decision_delay_minutes=5,
+            long_only=True,
+            strategy_name="unknown",
+        )
+
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            VergexCodePolicy(unknown)
+
+        self.assertEqual(
+            "hugeincrease_regime_v1", VergexCodePolicy(HUGEINCREASE_PROFILE).config()["strategy"]
+        )
 
 
 if __name__ == "__main__":

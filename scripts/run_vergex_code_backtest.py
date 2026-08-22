@@ -27,7 +27,11 @@ from alpha_backtest_lab.vergex.gates import (
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
-from alpha_backtest_lab.vergex.strategy import Ai500StrategyConfig, NexusStrategyConfig
+from alpha_backtest_lab.vergex.strategy import (
+    Ai500StrategyConfig,
+    HugeIncreaseStrategyConfig,
+    NexusStrategyConfig,
+)
 from alpha_backtest_lab.vergex.walkforward import account_config, make_policy
 
 
@@ -39,7 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run a Vergex code-only backtest on a frozen walk-forward OOS window."
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
-    parser.add_argument("--agent", required=True, choices=("ai500", "Nexus"))
+    parser.add_argument(
+        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease")
+    )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int)
@@ -154,11 +160,13 @@ def main() -> int:
 
 
 def _strategy_config(agent: str, parameters: dict[str, object]):
-    return (
-        Ai500StrategyConfig(**parameters)
-        if agent == "ai500"
-        else NexusStrategyConfig(**parameters)
-    )
+    if agent == "ai500":
+        return Ai500StrategyConfig(**parameters)
+    if agent == "Nexus":
+        return NexusStrategyConfig(**parameters)
+    if agent == "hugeincrease":
+        return HugeIncreaseStrategyConfig(**parameters)
+    raise ValueError(f"unsupported Vergex agent: {agent}")
 
 
 def _validate_args(args: argparse.Namespace) -> None:

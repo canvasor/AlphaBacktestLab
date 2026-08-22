@@ -92,6 +92,12 @@ class VergexParserTest(unittest.TestCase):
         self.assertIsNotNone(snapshot.tools_schema_sha256)
         self.assertEqual(hashlib.sha256(b"strategy").hexdigest(), snapshot.strategy_rule_sha256)
 
+    def test_parses_hugeincrease_with_its_own_profile(self):
+        snapshot = parse_vergex_prompt(request(prompt(), agent="hugeincrease"))
+
+        self.assertEqual("hugeincrease", snapshot.agent_name)
+        self.assertEqual({"5m", "15m", "1h"}, set(snapshot.symbols["BTCUSDT"].timeframes))
+
     def test_rejects_future_closed_bar(self):
         with self.assertRaisesRegex(VergexPromptError, "future_closed_candle"):
             parse_vergex_prompt(request(prompt(candle_time="01-01 00:00")))

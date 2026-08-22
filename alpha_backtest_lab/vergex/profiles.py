@@ -31,7 +31,24 @@ NEXUS_PROFILE = AgentProfile(
     },
 )
 
-PROFILES = {profile.agent_name: profile for profile in (AI500_PROFILE, NEXUS_PROFILE)}
+HUGEINCREASE_PROFILE = AgentProfile(
+    agent_name="hugeincrease",
+    decision_timeframe="5m",
+    required_timeframes=("5m", "15m", "1h"),
+    max_position_leverage=3.0,
+    max_account_leverage=2.0,
+    decision_delay_minutes=10,
+    long_only=False,
+    strategy_name="hugeincrease_regime_v1",
+    metadata={
+        "primary_system_prompt_sha256": "2380cf7452bef938010358c9d648fd4c7a40acb8549a3effc1488214f72b9356"
+    },
+)
+
+PROFILES = {
+    profile.agent_name: profile
+    for profile in (AI500_PROFILE, NEXUS_PROFILE, HUGEINCREASE_PROFILE)
+}
 
 
 def get_agent_profile(agent_name: str) -> AgentProfile:

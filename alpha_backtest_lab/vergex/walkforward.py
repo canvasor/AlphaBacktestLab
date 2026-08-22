@@ -7,9 +7,14 @@ from typing import Iterable
 
 from .account import PortfolioAccount, PortfolioConfig, PortfolioTrade
 from .models import AgentProfile
-from .strategy import Ai500StrategyConfig, NexusStrategyConfig, VergexCodePolicy
+from .strategy import (
+    Ai500StrategyConfig,
+    HugeIncreaseStrategyConfig,
+    NexusStrategyConfig,
+    VergexCodePolicy,
+)
 
-StrategyConfig = Ai500StrategyConfig | NexusStrategyConfig
+StrategyConfig = Ai500StrategyConfig | NexusStrategyConfig | HugeIncreaseStrategyConfig
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,28 @@ def strategy_candidates(agent_name: str) -> dict[str, StrategyConfig]:
             "atr_1_0": NexusStrategyConfig(atr_stop_multiple=1.0),
             "atr_1_2": NexusStrategyConfig(atr_stop_multiple=1.2),
         }
+    if agent_name == "hugeincrease":
+        return {
+            "balanced": HugeIncreaseStrategyConfig(),
+            "selective": HugeIncreaseStrategyConfig(
+                trend_gap_min_pct=0.4,
+                pullback_atr_multiple=0.5,
+                range_rsi_low=30,
+                range_rsi_high=70,
+                range_edge_fraction=0.2,
+                volume_ratio=1.2,
+                atr_stop_multiple=1.2,
+            ),
+            "sensitive": HugeIncreaseStrategyConfig(
+                trend_gap_min_pct=0.15,
+                pullback_atr_multiple=1.0,
+                range_rsi_low=40,
+                range_rsi_high=60,
+                range_edge_fraction=0.3,
+                volume_ratio=0.8,
+                require_volume=False,
+            ),
+        }
     raise ValueError(f"unsupported Vergex agent: {agent_name}")
 
 
@@ -138,6 +165,12 @@ def ablation_configs(config: StrategyConfig) -> dict[str, StrategyConfig]:
             "without_volume_wick": replace(config, use_volume_wick=False),
             "without_bollinger": replace(config, use_bollinger=False),
             "without_positioning": replace(config, use_positioning=False),
+        }
+    if isinstance(config, HugeIncreaseStrategyConfig):
+        return {
+            "without_trend": replace(config, use_trend=False),
+            "without_range": replace(config, use_range=False),
+            "without_volume": replace(config, require_volume=False),
         }
     return {
         "without_bullish_candle": replace(config, require_bullish_candle=False),
@@ -158,7 +191,11 @@ def execution_scenarios() -> dict[str, ExecutionScenario]:
 def make_policy(profile: AgentProfile, config: StrategyConfig) -> VergexCodePolicy:
     if isinstance(config, Ai500StrategyConfig):
         return VergexCodePolicy(profile, ai500_config=config)
-    return VergexCodePolicy(profile, nexus_config=config)
+    if isinstance(config, NexusStrategyConfig):
+        return VergexCodePolicy(profile, nexus_config=config)
+    if isinstance(config, HugeIncreaseStrategyConfig):
+        return VergexCodePolicy(profile, hugeincrease_config=config)
+    raise TypeError(f"unsupported Vergex strategy config: {type(config).__name__}")
 
 
 def account_config(

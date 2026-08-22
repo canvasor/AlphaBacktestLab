@@ -3,7 +3,11 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime
 
-from alpha_backtest_lab.vergex.strategy import Ai500StrategyConfig, NexusStrategyConfig
+from alpha_backtest_lab.vergex.strategy import (
+    Ai500StrategyConfig,
+    HugeIncreaseStrategyConfig,
+    NexusStrategyConfig,
+)
 from alpha_backtest_lab.vergex.walkforward import (
     ablation_configs,
     build_walkforward_split,
@@ -34,14 +38,20 @@ class VergexWalkForwardTest(unittest.TestCase):
     def test_candidate_ablation_and_stress_grids_are_explicit(self):
         ai = strategy_candidates("ai500")
         nexus = strategy_candidates("Nexus")
+        hugeincrease = strategy_candidates("hugeincrease")
 
         self.assertEqual(3, len(ai))
         self.assertEqual(3, len(nexus))
+        self.assertEqual(3, len(hugeincrease))
         self.assertIsInstance(ai["balanced"], Ai500StrategyConfig)
         self.assertIsInstance(nexus["atr_1_0"], NexusStrategyConfig)
+        self.assertIsInstance(hugeincrease["balanced"], HugeIncreaseStrategyConfig)
         self.assertFalse(ablation_configs(ai["balanced"])["without_rsi"].use_rsi)
         self.assertFalse(
             ablation_configs(nexus["atr_1_0"])["without_ema_slope"].require_ema_rising
+        )
+        self.assertFalse(
+            ablation_configs(hugeincrease["balanced"])["without_trend"].use_trend
         )
         self.assertEqual(2, execution_scenarios()["cost_2x_delay_2"].execution_delay_bars)
 

@@ -28,7 +28,9 @@ T = TypeVar("T")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a version-frozen Vergex counterfactual backtest.")
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
-    parser.add_argument("--agent", required=True, choices=["ai500", "Nexus"])
+    parser.add_argument(
+        "--agent", required=True, choices=["ai500", "Nexus", "hugeincrease"]
+    )
     parser.add_argument("--mode", default="code", choices=["code"])
     parser.add_argument("--start")
     parser.add_argument("--end")

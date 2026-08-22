@@ -21,7 +21,11 @@ from alpha_backtest_lab.vergex.llm import (
     compact_system_prompt,
 )
 from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
-from alpha_backtest_lab.vergex.profiles import AI500_PROFILE, NEXUS_PROFILE
+from alpha_backtest_lab.vergex.profiles import (
+    AI500_PROFILE,
+    HUGEINCREASE_PROFILE,
+    NEXUS_PROFILE,
+)
 from alpha_backtest_lab.vergex.parser import parse_vergex_prompt
 
 from tests.test_vergex_parser import prompt, request
@@ -63,6 +67,15 @@ class VergexLlmTest(unittest.TestCase):
         self.assertIn("position or pending order", v2)
         self.assertIn("Return exactly one tool call", v2)
         self.assertNotEqual(v1, v2)
+
+    def test_hugeincrease_prompt_is_regime_specific_and_v2_fails_closed(self):
+        prompt_text = compact_system_prompt(HUGEINCREASE_PROFILE)
+
+        self.assertIn("classify the 1h market as trend or range", prompt_text)
+        self.assertIn("symmetrically to long and short", prompt_text)
+        self.assertNotIn("Never open short", prompt_text)
+        with self.assertRaisesRegex(ValueError, "not defined"):
+            compact_system_prompt(HUGEINCREASE_PROFILE, VERGEX_LLM_STRATEGY_V2)
 
     def test_policy_config_records_strategy_and_prompt_versions(self):
         provider = OllamaCloudProvider(

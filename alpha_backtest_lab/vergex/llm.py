@@ -341,14 +341,27 @@ def compact_system_prompt(
         raise ValueError(f"unsupported Vergex LLM strategy: {strategy_version}")
     if strategy_version == VERGEX_LLM_STRATEGY_V2:
         return _v2_system_prompt(profile)
-    strategy = (
-        "Trade exhaustion reversals only when at least two independent signals agree across "
-        "15m, 1h and 4h: RSI extreme/reversal, high-volume rejection wick, Bollinger re-entry, "
-        "or positioning/netflow divergence. Long and short are allowed."
-        if profile.agent_name == "ai500"
-        else "Trade long-only trend continuation. Require a bullish completed candle, price above "
-        "a rising EMA20, and no material 15m/1h trend conflict. Never open short."
-    )
+    if profile.agent_name == "ai500":
+        strategy = (
+            "Trade exhaustion reversals only when at least two independent signals agree across "
+            "15m, 1h and 4h: RSI extreme/reversal, high-volume rejection wick, Bollinger re-entry, "
+            "or positioning/netflow divergence. Long and short are allowed."
+        )
+    elif profile.agent_name == "Nexus":
+        strategy = (
+            "Trade long-only trend continuation. Require a bullish completed candle, price above "
+            "a rising EMA20, and no material 15m/1h trend conflict. Never open short."
+        )
+    elif profile.agent_name == "hugeincrease":
+        strategy = (
+            "First classify the 1h market as trend or range. In a trend, trade only a 15m pullback "
+            "in the 1h direction after 5m momentum resumes; never chase an extended move or fade "
+            "the trend. In a range, trade only a confirmed reversal at a range edge and never at "
+            "the midpoint. Apply every rule symmetrically to long and short. Candidate presence is "
+            "an upstream filter, not proof that price must continue rising."
+        )
+    else:
+        raise ValueError(f"unsupported Vergex LLM profile: {profile.agent_name}")
     return (
         "You are a Vergex counterfactual trading policy evaluated on frozen unseen data. "
         "The user JSON is authoritative for time, simulated account, positions, orders and market. "
@@ -375,13 +388,17 @@ def _v2_system_prompt(profile: AgentProfile) -> str:
             "netflow only as tie-breakers after the complete price-trend setup passes; never let them "
             "override it. Do not trade exhaustion reversals or counter-trend mean reversion."
         )
-    else:
+    elif profile.agent_name == "Nexus":
         strategy = (
             "Use a long-only regime-first trend policy. An entry is eligible only when 5m, 15m and "
             "1h `tf` objects are all present with EMA20, EMA50, EMA slope, MACD and RSI. Require the "
             "1h and 15m closes above EMA20, EMA20 above EMA50 and positive EMA slope, followed by a "
             "5m close above EMA20 with positive MACD and RSI from 45 through 70. Treat missing, "
             "borderline or conflicting evidence as no entry. Never open short or counter-trend."
+        )
+    else:
+        raise ValueError(
+            f"{VERGEX_LLM_STRATEGY_V2} is not defined for {profile.agent_name}"
         )
     return (
         "You are a Vergex counterfactual trading policy evaluated on development or frozen unseen "
