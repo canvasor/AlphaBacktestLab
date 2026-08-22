@@ -28,6 +28,7 @@ class VergexLlmBacktestTest(unittest.TestCase):
         frozen = {
             "split": {
                 "development_start": "2026-05-01T00:00:00+00:00",
+                "development_end": "2026-06-30T04:00:00+00:00",
                 "oos_start": "2026-07-01T00:00:00+00:00",
                 "oos_end": "2026-08-01T00:00:00+00:00",
             }
@@ -48,12 +49,26 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertEqual(frozen["split"]["development_start"], research["start"])
         self.assertFalse(research["deployment_eligible"])
         self.assertEqual("development_research", development["kind"])
-        self.assertEqual(frozen["split"]["oos_start"], development["end"])
+        self.assertEqual(frozen["split"]["development_end"], development["end"])
         self.assertFalse(development["deployment_eligible"])
         self.assertEqual("frozen_oos", oos["kind"])
         self.assertFalse(gate["passed"])
         self.assertFalse(gate["checks"]["frozen_oos_window"])
         self.assertTrue(gate["diagnostic_checks_without_window_passed"])
+
+    def test_development_research_requires_embargo_boundary(self):
+        with self.assertRaisesRegex(SystemExit, "no development_end"):
+            _resolve_window(
+                {
+                    "split": {
+                        "development_start": "2026-05-01T00:00:00+00:00",
+                        "oos_start": "2026-07-01T00:00:00+00:00",
+                        "oos_end": "2026-08-01T00:00:00+00:00",
+                    }
+                },
+                research_full_history=False,
+                research_development_only=True,
+            )
 
     def test_research_windows_are_mutually_exclusive(self):
         parser = build_parser()

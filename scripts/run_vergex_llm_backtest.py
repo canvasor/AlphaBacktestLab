@@ -317,21 +317,33 @@ def _resolve_window(
     research_development_only: bool = False,
 ) -> dict[str, Any]:
     split = frozen["split"]
-    if research_full_history or research_development_only:
+    if research_full_history:
         start = split.get("development_start")
         if not isinstance(start, str) or not start:
             raise SystemExit(
                 "walk-forward report has no development_start for research"
             )
-        end = split["oos_start"] if research_development_only else split["oos_end"]
         return {
-            "kind": (
-                "development_research"
-                if research_development_only
-                else "full_history_research"
-            ),
+            "kind": "full_history_research",
             "start": start,
-            "end": str(end),
+            "end": str(split["oos_end"]),
+            "deployment_eligible": False,
+        }
+    if research_development_only:
+        start = split.get("development_start")
+        end = split.get("development_end")
+        if not isinstance(start, str) or not start:
+            raise SystemExit(
+                "walk-forward report has no development_start for research"
+            )
+        if not isinstance(end, str) or not end:
+            raise SystemExit(
+                "walk-forward report has no development_end for isolated research"
+            )
+        return {
+            "kind": "development_research",
+            "start": start,
+            "end": end,
             "deployment_eligible": False,
         }
     return {
