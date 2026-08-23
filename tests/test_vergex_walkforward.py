@@ -15,9 +15,17 @@ from alpha_backtest_lab.vergex.walkforward import (
     execution_scenarios,
     strategy_candidates,
 )
+from alpha_backtest_lab.vergex.profiles import get_agent_profile
 
 
 class VergexWalkForwardTest(unittest.TestCase):
+    def test_static_profile_uses_captured_range_timeframes(self):
+        profile = get_agent_profile("static")
+
+        self.assertEqual("15m", profile.decision_timeframe)
+        self.assertEqual(("15m", "1h", "4h"), profile.required_timeframes)
+        self.assertFalse(profile.long_only)
+
     def test_windows_apply_embargo_and_leave_final_oos(self):
         split = build_walkforward_split(
             datetime(2026, 5, 23, tzinfo=UTC),

@@ -80,6 +80,18 @@ watch
 """
 
 
+def static_prompt() -> str:
+    return (
+        prompt()
+        .replace("#### BTCUSDT (5m)", "#### BTCUSDT (4h)")
+        .replace("| 12-31 23:55 |", "| 12-31 20:00 |")
+        .replace(
+            "2026-01-01 00:00 UTC -> 2026-01-01 00:05 UTC (5m)",
+            "2026-01-01 00:00 UTC -> 2026-01-01 04:00 UTC (4h)",
+        )
+    )
+
+
 class VergexParserTest(unittest.TestCase):
     def test_parses_nexus_tables_and_uses_previous_year(self):
         snapshot = parse_vergex_prompt(request(prompt()))
@@ -110,6 +122,12 @@ class VergexParserTest(unittest.TestCase):
         self.assertEqual("Netflow Top (Flow 14.39M)", market.metadata["signal_sources"])
         self.assertEqual(14_390_000, market.metadata["signal_flow_usd"])
         self.assertEqual({"5m", "15m", "1h"}, set(market.timeframes))
+
+    def test_parses_static_with_its_own_multitimeframe_profile(self):
+        snapshot = parse_vergex_prompt(request(static_prompt(), agent="static"))
+
+        self.assertEqual("static", snapshot.agent_name)
+        self.assertEqual({"15m", "1h", "4h"}, set(snapshot.symbols["BTCUSDT"].timeframes))
 
     def test_rejects_future_closed_bar(self):
         with self.assertRaisesRegex(VergexPromptError, "future_closed_candle"):

@@ -59,6 +59,20 @@ HIGHOI_PROFILE = AgentProfile(
     },
 )
 
+STATIC_PROFILE = AgentProfile(
+    agent_name="static",
+    decision_timeframe="15m",
+    required_timeframes=("15m", "1h", "4h"),
+    max_position_leverage=3.0,
+    max_account_leverage=2.0,
+    decision_delay_minutes=20,
+    long_only=False,
+    strategy_name="static_range_reversal_v1",
+    metadata={
+        "primary_system_prompt_sha256": "da93d3ef63b3b069dff3a8cedca6b2ee3022d75af2d32d4c21b6308123062bfd"
+    },
+)
+
 PROFILES = {
     profile.agent_name: profile
     for profile in (
@@ -66,6 +80,7 @@ PROFILES = {
         NEXUS_PROFILE,
         HUGEINCREASE_PROFILE,
         HIGHOI_PROFILE,
+        STATIC_PROFILE,
     )
 }
 
