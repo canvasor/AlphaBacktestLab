@@ -150,6 +150,9 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
     token_limit = int(report["run"]["max_estimated_prompt_tokens"])
     actions = policy.get("actions", {})
     opens = int(actions.get("open_long", 0)) + int(actions.get("open_short", 0))
+    account = report.get("accounts", {}).get("llm", {})
+    metrics = account.get("metrics", {}) if isinstance(account, dict) else {}
+    trade_count = int(metrics.get("trade_count", 0)) if isinstance(metrics, dict) else 0
     checks = {
         "deepseek_model": bool(report["run"]["model_identity_gate"]["passed"]),
         "completed_decisions": (
@@ -179,6 +182,7 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
         checks["no_unexpected_thinking"] = int(usage.get("thinking_responses", 0)) == 0
     if require_open:
         checks["produced_open_action"] = opens > 0
+        checks["executed_trade"] = trade_count > 0
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -194,6 +198,7 @@ def evaluate_report(report: dict[str, object], *, require_open: bool) -> dict[st
         ),
         "max_estimated_prompt_tokens": maximum_estimated,
         "open_actions": opens,
+        "trade_count": trade_count,
     }
 
 

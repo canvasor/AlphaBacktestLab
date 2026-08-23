@@ -69,6 +69,16 @@ class VergexLlmStagedTest(unittest.TestCase):
         report["policies"]["llm"]["actions"] = {"watch": 10}
         self.assertFalse(evaluate_report(report, require_open=True)["passed"])
 
+    def test_open_action_without_executed_trade_does_not_expand(self):
+        report = sample_report()
+        report["accounts"]["llm"]["metrics"]["trade_count"] = 0
+
+        gate = evaluate_report(report, require_open=True)
+
+        self.assertTrue(gate["checks"]["produced_open_action"])
+        self.assertFalse(gate["checks"]["executed_trade"])
+        self.assertFalse(gate["passed"])
+
     def test_gate_rejects_wrong_model_or_incomplete_telemetry(self):
         report = sample_report()
         report["run"]["model_identity_gate"]["passed"] = False
@@ -139,6 +149,7 @@ def sample_report() -> dict:
                 },
             }
         },
+        "accounts": {"llm": {"metrics": {"trade_count": 1}}},
     }
 
 
