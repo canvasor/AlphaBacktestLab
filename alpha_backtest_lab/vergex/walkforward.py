@@ -12,6 +12,7 @@ from .strategy import (
     HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
+    StaticRangeStrategyConfig,
     VergexCodePolicy,
 )
 
@@ -20,6 +21,7 @@ StrategyConfig = (
     | NexusStrategyConfig
     | HugeIncreaseStrategyConfig
     | HighOiStrategyConfig
+    | StaticRangeStrategyConfig
 )
 
 
@@ -177,6 +179,31 @@ def strategy_candidates(agent_name: str) -> dict[str, StrategyConfig]:
                 minimum_signal_flow_usd=250_000.0,
             ),
         }
+    if agent_name == "static":
+        return {
+            "balanced": StaticRangeStrategyConfig(),
+            "selective": StaticRangeStrategyConfig(
+                range_lookback=36,
+                range_edge_fraction=0.2,
+                maximum_ema_gap_pct=0.5,
+                maximum_ema_slope_pct=0.12,
+                rsi_low=30.0,
+                rsi_high=70.0,
+                wick_body_ratio=2.5,
+                stop_atr_buffer=0.35,
+            ),
+            "sensitive": StaticRangeStrategyConfig(
+                range_lookback=18,
+                range_edge_fraction=0.3,
+                maximum_ema_gap_pct=1.0,
+                maximum_ema_slope_pct=0.35,
+                rsi_low=40.0,
+                rsi_high=60.0,
+                wick_body_ratio=1.5,
+                stop_atr_buffer=0.2,
+                require_atr_contraction=False,
+            ),
+        }
     raise ValueError(f"unsupported Vergex agent: {agent_name}")
 
 
@@ -199,6 +226,12 @@ def ablation_configs(config: StrategyConfig) -> dict[str, StrategyConfig]:
             "without_signal_flow": replace(config, use_signal_flow=False),
             "require_oi_confirmation": replace(config, require_oi_confirmation=True),
             "require_volume_confirmation": replace(config, require_volume=True),
+        }
+    if isinstance(config, StaticRangeStrategyConfig):
+        return {
+            "without_range_regime": replace(config, require_range_regime=False),
+            "without_atr_contraction": replace(config, require_atr_contraction=False),
+            "without_positioning": replace(config, use_positioning=False),
         }
     return {
         "without_bullish_candle": replace(config, require_bullish_candle=False),
@@ -225,6 +258,8 @@ def make_policy(profile: AgentProfile, config: StrategyConfig) -> VergexCodePoli
         return VergexCodePolicy(profile, hugeincrease_config=config)
     if isinstance(config, HighOiStrategyConfig):
         return VergexCodePolicy(profile, highoi_config=config)
+    if isinstance(config, StaticRangeStrategyConfig):
+        return VergexCodePolicy(profile, static_config=config)
     raise TypeError(f"unsupported Vergex strategy config: {type(config).__name__}")
 
 
@@ -245,7 +280,9 @@ def account_config(
         max_position_leverage=profile.max_position_leverage,
         execution_timeframe=profile.decision_timeframe,
         execution_delay_bars=scenario.execution_delay_bars,
-        max_position_data_gap_minutes=60 if profile.agent_name == "ai500" else 30,
+        max_position_data_gap_minutes=(
+            60 if profile.decision_timeframe == "15m" else 30
+        ),
     )
 
 

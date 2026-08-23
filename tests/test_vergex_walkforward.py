@@ -8,6 +8,7 @@ from alpha_backtest_lab.vergex.strategy import (
     HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
+    StaticRangeStrategyConfig,
 )
 from alpha_backtest_lab.vergex.walkforward import (
     ablation_configs,
@@ -49,15 +50,18 @@ class VergexWalkForwardTest(unittest.TestCase):
         nexus = strategy_candidates("Nexus")
         hugeincrease = strategy_candidates("hugeincrease")
         highoi = strategy_candidates("highoi")
+        static = strategy_candidates("static")
 
         self.assertEqual(3, len(ai))
         self.assertEqual(3, len(nexus))
         self.assertEqual(3, len(hugeincrease))
         self.assertEqual(3, len(highoi))
+        self.assertEqual(3, len(static))
         self.assertIsInstance(ai["balanced"], Ai500StrategyConfig)
         self.assertIsInstance(nexus["atr_1_0"], NexusStrategyConfig)
         self.assertIsInstance(hugeincrease["balanced"], HugeIncreaseStrategyConfig)
         self.assertIsInstance(highoi["balanced"], HighOiStrategyConfig)
+        self.assertIsInstance(static["balanced"], StaticRangeStrategyConfig)
         self.assertFalse(ablation_configs(ai["balanced"])["without_rsi"].use_rsi)
         self.assertFalse(
             ablation_configs(nexus["atr_1_0"])["without_ema_slope"].require_ema_rising
@@ -67,6 +71,9 @@ class VergexWalkForwardTest(unittest.TestCase):
         )
         self.assertFalse(
             ablation_configs(highoi["balanced"])["without_signal_flow"].use_signal_flow
+        )
+        self.assertFalse(
+            ablation_configs(static["balanced"])["without_range_regime"].require_range_regime
         )
         self.assertEqual(2, execution_scenarios()["cost_2x_delay_2"].execution_delay_bars)
 

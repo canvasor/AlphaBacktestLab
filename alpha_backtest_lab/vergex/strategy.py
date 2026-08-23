@@ -87,6 +87,31 @@ class HighOiStrategyConfig:
     require_volume: bool = False
 
 
+@dataclass(frozen=True)
+class StaticRangeStrategyConfig:
+    range_lookback: int = 24
+    range_edge_fraction: float = 0.25
+    maximum_ema_gap_pct: float = 0.75
+    maximum_ema_slope_pct: float = 0.2
+    atr_contraction_tolerance: float = 1.05
+    rsi_low: float = 35.0
+    rsi_high: float = 65.0
+    wick_body_ratio: float = 2.0
+    minimum_confirmations: int = 2
+    stop_atr_buffer: float = 0.25
+    minimum_reward_risk: float = 1.5
+    leverage: float = 3.0
+    risk_fraction: float = 0.005
+    risk_sizing_buffer: float = 0.95
+    max_notional_fraction: float = 0.5
+    require_range_regime: bool = True
+    require_atr_contraction: bool = True
+    use_rsi: bool = True
+    use_candlestick: bool = True
+    use_macd: bool = True
+    use_positioning: bool = True
+
+
 class VergexCodePolicy:
     name = "code"
 
@@ -98,6 +123,7 @@ class VergexCodePolicy:
         nexus_config: NexusStrategyConfig | None = None,
         hugeincrease_config: HugeIncreaseStrategyConfig | None = None,
         highoi_config: HighOiStrategyConfig | None = None,
+        static_config: StaticRangeStrategyConfig | None = None,
     ) -> None:
         self.profile = profile
         if profile.agent_name == "ai500":
@@ -106,6 +132,7 @@ class VergexCodePolicy:
                 | NexusTrendStrategy
                 | HugeIncreaseRegimeStrategy
                 | HighOiNetflowTrendStrategy
+                | StaticRangeReversalStrategy
             ) = Ai500ReversalStrategy(ai500_config)
         elif profile.agent_name == "Nexus":
             self.strategy = NexusTrendStrategy(nexus_config)
@@ -113,6 +140,8 @@ class VergexCodePolicy:
             self.strategy = HugeIncreaseRegimeStrategy(hugeincrease_config)
         elif profile.agent_name == "highoi":
             self.strategy = HighOiNetflowTrendStrategy(highoi_config)
+        elif profile.agent_name == "static":
+            self.strategy = StaticRangeReversalStrategy(static_config)
         else:
             raise ValueError(f"unsupported Vergex code policy: {profile.agent_name}")
         self._counters: Counter[str] = Counter()
@@ -903,6 +932,316 @@ class HighOiNetflowTrendStrategy:
             reasoning="netflow_trend_pullback",
             take_profit_fraction=1.0,
         )
+
+
+class StaticRangeReversalStrategy:
+    """Trade fixed-universe range edges using completed-candle confirmations."""
+
+    AUTHORIZED_SYMBOLS = frozenset(
+        f"{base}{quote}"
+        for base in ("ETH", "BNB", "SOL", "HYPE", "ZEC")
+        for quote in ("USDT", "USDC")
+    )
+
+    def __init__(self, config: StaticRangeStrategyConfig | None = None) -> None:
+        self.config = config or StaticRangeStrategyConfig()
+
+    def decide(
+        self,
+        snapshot: VergexSnapshot,
+        account: PortfolioSnapshot,
+        market: RollingMarketState,
+    ) -> tuple[VergexAction, ...]:
+        dataset = market.to_dataset()
+        if account.pending_orders:
+            return ()
+        exit_action = self._exit(account, dataset)
+        if exit_action is not None:
+            return (exit_action,)
+        held = {position.symbol for position in account.positions}
+        candidates: list[tuple[float, str, str]] = []
+        for symbol in sorted(snapshot.symbols):
+            if (
+                symbol not in self.AUTHORIZED_SYMBOLS
+                or symbol in held
+                or symbol in snapshot.excluded_symbols
+            ):
+                continue
+            signal = self._signal(snapshot.symbols[symbol], dataset)
+            if signal is not None:
+                side, strength = signal
+                candidates.append((strength, symbol, side))
+        if not candidates:
+            return ()
+        _strength, symbol, side = max(candidates)
+        action = self._entry(
+            symbol=symbol,
+            side=side,
+            snapshot=snapshot.symbols[symbol],
+            dataset=dataset,
+            account=account,
+        )
+        return (action,) if action is not None else ()
+
+    def _signal(
+        self, snapshot: VergexSymbolSnapshot, dataset: MarketDataset
+    ) -> tuple[str, float] | None:
+        fifteen = build_features(dataset.series(snapshot.symbol, "15m"))
+        hourly = build_features(dataset.series(snapshot.symbol, "1h"))
+        four_hour = build_features(dataset.series(snapshot.symbol, "4h"))
+        if min(len(fifteen), len(hourly), len(four_hour)) < 2:
+            return None
+        fast = fifteen[-1]
+        previous = fifteen[-2]
+        medium = hourly[-1]
+        slow = four_hour[-1]
+        if any(
+            value is None
+            for value in (
+                fast.rsi14,
+                previous.rsi14,
+                fast.macd,
+                previous.macd,
+                fast.atr14,
+                medium.atr14,
+                medium.ema20,
+                medium.ema50,
+                slow.ema20,
+                slow.ema20_previous,
+                slow.ema50,
+            )
+        ):
+            return None
+        price = snapshot.current_price
+        levels = self._range_levels(snapshot.symbol, dataset)
+        if price is None or levels is None:
+            return None
+        range_low, range_high = levels
+        width = range_high - range_low
+        if not range_low <= price <= range_high:
+            return None
+        if self.config.require_range_regime:
+            hourly_gap = abs(float(medium.ema20) - float(medium.ema50)) / price * 100
+            slow_gap = abs(float(slow.ema20) - float(slow.ema50)) / price * 100
+            slow_slope = (
+                abs(float(slow.ema20) / float(slow.ema20_previous) - 1) * 100
+            )
+            if (
+                max(hourly_gap, slow_gap) > self.config.maximum_ema_gap_pct
+                or slow_slope > self.config.maximum_ema_slope_pct
+            ):
+                return None
+        if self.config.require_atr_contraction:
+            if len(hourly) < 6 or hourly[-6].atr14 is None:
+                return None
+            if float(medium.atr14) > (
+                float(hourly[-6].atr14) * self.config.atr_contraction_tolerance
+            ):
+                return None
+
+        lower_edge = range_low + width * self.config.range_edge_fraction
+        upper_edge = range_high - width * self.config.range_edge_fraction
+        if price <= lower_edge:
+            confirmations = self._confirmations(snapshot, fast, previous, "long")
+            if confirmations >= self.config.minimum_confirmations:
+                closeness = (lower_edge - price) / width
+                return "long", confirmations + closeness
+        if price >= upper_edge:
+            confirmations = self._confirmations(snapshot, fast, previous, "short")
+            if confirmations >= self.config.minimum_confirmations:
+                closeness = (price - upper_edge) / width
+                return "short", confirmations + closeness
+        return None
+
+    def _confirmations(
+        self,
+        snapshot: VergexSymbolSnapshot,
+        current: BarFeatures,
+        previous: BarFeatures,
+        side: str,
+    ) -> int:
+        candle = current.candle
+        prior = previous.candle
+        body = max(abs(candle.close - candle.open), candle.close * 1e-9)
+        lower_wick = min(candle.open, candle.close) - candle.low
+        upper_wick = candle.high - max(candle.open, candle.close)
+        confirmations = 0
+        if side == "long":
+            if (
+                self.config.use_rsi
+                and float(previous.rsi14) <= self.config.rsi_low
+                and float(current.rsi14) > float(previous.rsi14)
+            ):
+                confirmations += 1
+            bullish_engulf = (
+                prior.close < prior.open
+                and candle.close > candle.open
+                and candle.open <= prior.close
+                and candle.close >= prior.open
+            )
+            if self.config.use_candlestick and (
+                lower_wick / body >= self.config.wick_body_ratio or bullish_engulf
+            ):
+                confirmations += 1
+            if (
+                self.config.use_macd
+                and float(previous.macd) < 0
+                and float(current.macd) > float(previous.macd)
+            ):
+                confirmations += 1
+            if self.config.use_positioning and self._positive_netflow(snapshot):
+                confirmations += 1
+        else:
+            if (
+                self.config.use_rsi
+                and float(previous.rsi14) >= self.config.rsi_high
+                and float(current.rsi14) < float(previous.rsi14)
+            ):
+                confirmations += 1
+            bearish_engulf = (
+                prior.close > prior.open
+                and candle.close < candle.open
+                and candle.open >= prior.close
+                and candle.close <= prior.open
+            )
+            if self.config.use_candlestick and (
+                upper_wick / body >= self.config.wick_body_ratio or bearish_engulf
+            ):
+                confirmations += 1
+            if (
+                self.config.use_macd
+                and float(previous.macd) > 0
+                and float(current.macd) < float(previous.macd)
+            ):
+                confirmations += 1
+            if self.config.use_positioning and self._oi_price_stall(
+                snapshot, current, previous
+            ):
+                confirmations += 1
+        return confirmations
+
+    @staticmethod
+    def _positive_netflow(snapshot: VergexSymbolSnapshot) -> bool:
+        values = snapshot.metadata.get("institution_netflow")
+        return isinstance(values, dict) and any(
+            isinstance(value, (int, float)) and value > 0 for value in values.values()
+        )
+
+    @staticmethod
+    def _oi_price_stall(
+        snapshot: VergexSymbolSnapshot,
+        current: BarFeatures,
+        previous: BarFeatures,
+    ) -> bool:
+        values = snapshot.metadata.get("open_interest_changes_pct")
+        return (
+            isinstance(values, dict)
+            and any(
+                isinstance(value, (int, float)) and value > 0
+                for value in values.values()
+            )
+            and current.candle.close <= previous.candle.close
+        )
+
+    def _range_levels(
+        self, symbol: str, dataset: MarketDataset
+    ) -> tuple[float, float] | None:
+        bars = dataset.series(symbol, "1h")
+        if len(bars) < self.config.range_lookback:
+            return None
+        recent = bars[-self.config.range_lookback :]
+        low = min(candle.low for candle in recent)
+        high = max(candle.high for candle in recent)
+        return (low, high) if high > low else None
+
+    def _entry(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        snapshot: VergexSymbolSnapshot,
+        dataset: MarketDataset,
+        account: PortfolioSnapshot,
+    ) -> VergexAction | None:
+        price = snapshot.current_price
+        levels = self._range_levels(symbol, dataset)
+        features = build_features(dataset.series(symbol, "15m"))
+        if price is None or levels is None or not features or features[-1].atr14 is None:
+            return None
+        range_low, range_high = levels
+        midpoint = (range_low + range_high) / 2
+        atr = float(features[-1].atr14)
+        if side == "long":
+            stop = range_low - atr * self.config.stop_atr_buffer
+            target = midpoint
+            risk_distance = price - stop
+            reward_distance = target - price
+            name = "open_long"
+        else:
+            stop = range_high + atr * self.config.stop_atr_buffer
+            target = midpoint
+            risk_distance = stop - price
+            reward_distance = price - target
+            name = "open_short"
+        if (
+            stop <= 0
+            or target <= 0
+            or risk_distance <= 0
+            or reward_distance / risk_distance < self.config.minimum_reward_risk
+        ):
+            return None
+        quantity = _risk_quantity(
+            equity=account.equity,
+            price=price,
+            risk_distance=risk_distance,
+            risk_fraction=self.config.risk_fraction * self.config.risk_sizing_buffer,
+            max_notional_fraction=self.config.max_notional_fraction,
+        )
+        if quantity <= 0 or price * quantity < (snapshot.min_order_notional or 0.0):
+            return None
+        return VergexAction(
+            name=name,
+            call_id=f"code-{symbol}-static-range-{side}",
+            symbol=symbol,
+            quantity=quantity,
+            quantity_type="COINS",
+            leverage=self.config.leverage,
+            stop_loss=stop,
+            take_profit=target,
+            confidence=70,
+            reasoning="static_range_edge_reversal",
+            take_profit_fraction=1.0,
+        )
+
+    def _exit(
+        self, account: PortfolioSnapshot, dataset: MarketDataset
+    ) -> VergexAction | None:
+        for position in sorted(
+            account.positions,
+            key=lambda item: (item.symbol, item.opened_at, item.position_id),
+        ):
+            bars = dataset.series(position.symbol, "1h")
+            if len(bars) < self.config.range_lookback + 1:
+                continue
+            reference = bars[-self.config.range_lookback - 1 : -1]
+            latest = bars[-1]
+            broke_range = (
+                position.side == "long"
+                and latest.close < min(candle.low for candle in reference)
+            ) or (
+                position.side == "short"
+                and latest.close > max(candle.high for candle in reference)
+            )
+            if broke_range:
+                return VergexAction(
+                    name="close_position",
+                    call_id=f"code-close-{position.position_id}",
+                    symbol=position.symbol,
+                    side=position.side,
+                    position_id=position.position_id,
+                    reasoning="static_range_break",
+                )
+        return None
 
 
 def _ai500_exit(account: PortfolioSnapshot, dataset: MarketDataset) -> VergexAction | None:

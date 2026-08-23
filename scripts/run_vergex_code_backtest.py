@@ -32,6 +32,7 @@ from alpha_backtest_lab.vergex.strategy import (
     HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
+    StaticRangeStrategyConfig,
 )
 from alpha_backtest_lab.vergex.walkforward import account_config, make_policy
 
@@ -45,7 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument(
-        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease", "highoi")
+        "--agent",
+        required=True,
+        choices=("ai500", "Nexus", "hugeincrease", "highoi", "static"),
     )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument(
@@ -187,6 +190,8 @@ def _strategy_config(agent: str, parameters: dict[str, object]):
         return HugeIncreaseStrategyConfig(**parameters)
     if agent == "highoi":
         return HighOiStrategyConfig(**parameters)
+    if agent == "static":
+        return StaticRangeStrategyConfig(**parameters)
     raise ValueError(f"unsupported Vergex agent: {agent}")
 
 

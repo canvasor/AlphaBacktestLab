@@ -39,7 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument(
-        "--agent", required=True, choices=["ai500", "Nexus", "hugeincrease", "highoi"]
+        "--agent",
+        required=True,
+        choices=["ai500", "Nexus", "hugeincrease", "highoi", "static"],
     )
     parser.add_argument("--version-manifest", required=True)
     parser.add_argument("--split-manifest", required=True)
@@ -69,7 +71,9 @@ def main() -> int:
     coverage = version_agent["coverage"]
     first_at = _parse_time(coverage["first_created_at"])
     last_at = _parse_time(coverage["last_created_at"])
-    embargo_hours = args.embargo_hours or (80 if args.agent == "ai500" else 20)
+    embargo_hours = args.embargo_hours or (
+        80 if args.agent in {"ai500", "static"} else 20
+    )
     split = build_walkforward_split(
         first_at,
         last_at,

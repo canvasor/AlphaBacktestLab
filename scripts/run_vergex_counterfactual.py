@@ -29,7 +29,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a version-frozen Vergex counterfactual backtest.")
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument(
-        "--agent", required=True, choices=["ai500", "Nexus", "hugeincrease", "highoi"]
+        "--agent",
+        required=True,
+        choices=["ai500", "Nexus", "hugeincrease", "highoi", "static"],
     )
     parser.add_argument("--mode", default="code", choices=["code"])
     parser.add_argument("--start")
@@ -82,7 +84,9 @@ def main() -> int:
         max_position_leverage=profile.max_position_leverage,
         execution_timeframe=profile.decision_timeframe,
         execution_delay_bars=args.execution_delay_bars,
-        max_position_data_gap_minutes=60 if args.agent == "ai500" else 30,
+        max_position_data_gap_minutes=(
+            60 if profile.decision_timeframe == "15m" else 30
+        ),
     )
     policy = VergexCodePolicy(profile)
     requests = _with_progress(
