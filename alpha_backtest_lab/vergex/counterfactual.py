@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from alpha_backtest_lab.capture import CapturedRequest
 from alpha_backtest_lab.market import RollingMarketState
@@ -65,6 +65,7 @@ def run_vergex_counterfactual(
     allowed_system_prompt_sha256: Iterable[str] | None = None,
     max_bars_per_series: int = 512,
     max_decisions: int | None = None,
+    decision_selector: Callable[[datetime], bool] | None = None,
 ) -> VergexCounterfactualResult:
     if not policies:
         raise ValueError("at least one policy is required")
@@ -159,9 +160,13 @@ def run_vergex_counterfactual(
         if not update.decision_due:
             counters["no_new_decision_bar"] += 1
             continue
+        counters["decision_bars_observed"] += 1
         if max_decisions is not None and counters["decision_requests"] >= max_decisions:
             counters["decision_limit_reached"] += 1
             break
+        if decision_selector is not None and not decision_selector(snapshot.market_time):
+            counters["decision_bars_sampled_out"] += 1
+            continue
         counters["decision_requests"] += 1
         for name, policy in policies.items():
             account = accounts[name]

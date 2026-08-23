@@ -3,17 +3,20 @@ from __future__ import annotations
 import contextlib
 import io
 import unittest
+from datetime import UTC, datetime, timedelta
 
 from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
 )
 from scripts.run_vergex_llm_backtest import (
+    TimeStratifiedDecisionSelector,
     _force_research_only_gate,
     _model_identity_gate,
     _prompt_data_gate_for_window,
     _resolve_window,
     _strategy_config,
+    _validate_args,
     build_parser,
 )
 from alpha_backtest_lab.vergex.strategy import (
@@ -86,6 +89,40 @@ class VergexLlmBacktestTest(unittest.TestCase):
                         "--research-development-only",
                     ]
                 )
+
+    def test_stratified_research_requires_development_window(self):
+        args = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--research-stratified",
+            ]
+        )
+
+        with self.assertRaisesRegex(SystemExit, "requires"):
+            _validate_args(args)
+
+    def test_time_stratified_selector_uses_midpoints_without_future_selection(self):
+        start = datetime(2026, 5, 1, tzinfo=UTC)
+        selector = TimeStratifiedDecisionSelector.from_window(
+            start.isoformat(), (start + timedelta(minutes=40)).isoformat(), 4
+        )
+        selected = [
+            at
+            for minute in range(41)
+            if selector(at := start + timedelta(minutes=minute))
+        ]
+
+        self.assertEqual(
+            [5, 15, 25, 35],
+            [int((at - start).total_seconds() / 60) for at in selected],
+        )
+        report = selector.report()
+        self.assertEqual(4, report["selected_decisions"])
+        self.assertEqual(0, report["missed_anchors"])
+        self.assertEqual("time_stratified_development", report["mode"])
 
     def test_strategy_config_is_explicit_for_each_supported_agent(self):
         self.assertIsInstance(_strategy_config("ai500", {}), Ai500StrategyConfig)

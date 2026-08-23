@@ -6,7 +6,8 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator, TypeVar
 
@@ -86,6 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Results are always research-only and cannot pass deployment gate."
         ),
     )
+    parser.add_argument(
+        "--research-stratified",
+        action="store_true",
+        help=(
+            "Within development-only research, update all sequential market/account state but "
+            "call the LLM only at max-decisions evenly spaced time anchors."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int, default=10)
     parser.add_argument("--max-provider-calls", type=int, default=10)
@@ -127,6 +136,13 @@ def main() -> int:
         frozen,
         research_full_history=args.research_full_history,
         research_development_only=args.research_development_only,
+    )
+    decision_selector = (
+        TimeStratifiedDecisionSelector.from_window(
+            str(window["start"]), str(window["end"]), args.max_decisions
+        )
+        if args.research_stratified
+        else None
     )
     external_audit = (
         _load_external_audit(
@@ -191,6 +207,9 @@ def main() -> int:
             "agent": args.agent,
             "walkforward_report": args.walkforward_report,
             "window": window,
+            "decision_sampling": _decision_sampling_report(
+                decision_selector, args.max_decisions
+            ),
             "llm_strategy_version": args.llm_strategy_version,
             "oos_start": frozen["split"]["oos_start"],
             "oos_end": frozen["split"]["oos_end"],
@@ -247,6 +266,7 @@ def main() -> int:
             allowed_system_prompt_sha256=tuple(frozen["versions"]),
             max_bars_per_series=args.max_bars_per_series,
             max_decisions=args.max_decisions,
+            decision_selector=decision_selector,
         )
     finally:
         cache.close()
@@ -281,6 +301,9 @@ def main() -> int:
             "agent": args.agent,
             "mode": "llm",
             "window": window,
+            "decision_sampling": _decision_sampling_report(
+                decision_selector, args.max_decisions
+            ),
             "provider": provider.name,
             "model": provider.model,
             "model_identity_gate": model_gate,
@@ -333,6 +356,64 @@ def _strategy_config(agent: str, parameters: dict[str, Any]):
     if agent == "static":
         return StaticRangeStrategyConfig(**parameters)
     raise ValueError(f"unsupported Vergex LLM agent: {agent}")
+
+
+@dataclass
+class TimeStratifiedDecisionSelector:
+    anchors: tuple[datetime, ...]
+    _next_index: int = field(default=0, init=False)
+    _missed_anchors: int = field(default=0, init=False)
+    _selected_at: list[datetime] = field(default_factory=list, init=False)
+
+    @classmethod
+    def from_window(
+        cls, start: str, end: str, sample_count: int
+    ) -> "TimeStratifiedDecisionSelector":
+        start_at = datetime.fromisoformat(start)
+        end_at = datetime.fromisoformat(end)
+        if sample_count < 1 or end_at <= start_at:
+            raise ValueError("stratified sampling requires a positive window and sample count")
+        step = (end_at - start_at) / sample_count
+        return cls(
+            tuple(start_at + step / 2 + step * index for index in range(sample_count))
+        )
+
+    def __call__(self, market_time: datetime) -> bool:
+        if self._next_index >= len(self.anchors):
+            return False
+        while (
+            self._next_index + 1 < len(self.anchors)
+            and market_time >= self.anchors[self._next_index + 1]
+        ):
+            self._next_index += 1
+            self._missed_anchors += 1
+        if market_time < self.anchors[self._next_index]:
+            return False
+        self._selected_at.append(market_time)
+        self._next_index += 1
+        return True
+
+    def report(self) -> dict[str, object]:
+        return {
+            "mode": "time_stratified_development",
+            "anchor_alignment": "stratum_midpoint_first_decision_at_or_after",
+            "requested_decisions": len(self.anchors),
+            "anchors": [value.isoformat() for value in self.anchors],
+            "selected_at": [value.isoformat() for value in self._selected_at],
+            "selected_decisions": len(self._selected_at),
+            "missed_anchors": self._missed_anchors,
+        }
+
+
+def _decision_sampling_report(
+    selector: TimeStratifiedDecisionSelector | None, requested_decisions: int
+) -> dict[str, object]:
+    if selector is not None:
+        return selector.report()
+    return {
+        "mode": "sequential_first_decisions",
+        "requested_decisions": requested_decisions,
+    }
 
 
 def _resolve_window(
@@ -476,6 +557,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--recent-decision-bars must be between 1 and 12")
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
+    if args.research_stratified and not args.research_development_only:
+        raise SystemExit(
+            "--research-stratified requires --research-development-only"
+        )
 
 
 def _enforce_cache_limit(path: Path, maximum_mib: float) -> None:

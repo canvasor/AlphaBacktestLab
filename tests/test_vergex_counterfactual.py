@@ -91,6 +91,26 @@ class VergexCounterfactualTest(unittest.TestCase):
                 system_prompt_sha256=version,
             )
 
+    def test_decision_selector_preserves_market_updates_without_calling_policy(self):
+        selected = request(prompt())
+        version = hashlib.sha256(selected.system_prompt.encode("utf-8")).hexdigest()
+        policy = WatchPolicy()
+
+        result = run_vergex_counterfactual(
+            [selected],
+            profile=NEXUS_PROFILE,
+            policies={"watch": policy},
+            account_config=PortfolioConfig(execution_timeframe="5m"),
+            system_prompt_sha256=version,
+            decision_selector=lambda _market_time: False,
+        )
+
+        self.assertEqual(0, policy.decisions)
+        self.assertEqual(1, result.data_stats["decision_bars_observed"])
+        self.assertEqual(1, result.data_stats["decision_bars_sampled_out"])
+        self.assertNotIn("decision_requests", result.data_stats)
+        self.assertGreater(result.data_stats["completed_bars_observed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
