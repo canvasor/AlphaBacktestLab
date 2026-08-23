@@ -28,6 +28,7 @@ from alpha_backtest_lab.vergex.profiles import (
     HIGHOI_PROFILE,
     HUGEINCREASE_PROFILE,
     NEXUS_PROFILE,
+    STATIC_PROFILE,
 )
 from alpha_backtest_lab.vergex.parser import parse_vergex_prompt
 
@@ -90,6 +91,17 @@ class VergexLlmTest(unittest.TestCase):
         self.assertIn("Open-interest changes", prompt_text)
         with self.assertRaisesRegex(ValueError, "not defined"):
             compact_system_prompt(HIGHOI_PROFILE, VERGEX_LLM_STRATEGY_V2)
+
+    def test_static_prompt_is_range_specific_and_v2_fails_closed(self):
+        prompt_text = compact_system_prompt(STATIC_PROFILE)
+
+        self.assertIn("`range.windows`", prompt_text)
+        self.assertIn("lower 25%", prompt_text)
+        self.assertIn("upper 25%", prompt_text)
+        self.assertIn("ETH, BNB, SOL, HYPE and ZEC", prompt_text)
+        self.assertIn("completed 1h range break", prompt_text)
+        with self.assertRaisesRegex(ValueError, "not defined"):
+            compact_system_prompt(STATIC_PROFILE, VERGEX_LLM_STRATEGY_V2)
 
     def test_policy_config_records_strategy_and_prompt_versions(self):
         provider = OllamaCloudProvider(
@@ -311,6 +323,63 @@ class VergexLlmTest(unittest.TestCase):
         ]["properties"]["symbol"]
         self.assertEqual(["BTCUSDT"], symbol_schema["enum"])
 
+    def test_static_prompt_whitelist_and_range_risk_are_deterministic(self):
+        snapshot = static_market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=STATIC_PROFILE.decision_delay_minutes,
+            decision_timeframe=STATIC_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        account = PortfolioAccount().snapshot(snapshot.market_time)
+        payload = VergexCompactPromptBuilder().payload(
+            snapshot, account, market, STATIC_PROFILE
+        )
+
+        self.assertTrue(payload["symbols"]["ETHUSDT"]["eligible"])
+        self.assertFalse(payload["symbols"]["BTCUSDT"]["eligible"])
+        range_state = payload["symbols"]["ETHUSDT"]["range"]
+        self.assertEqual(95.0, range_state["windows"]["24"]["low"])
+        self.assertEqual(109.0, range_state["windows"]["24"]["high"])
+        self.assertEqual(102.0, range_state["windows"]["24"]["mid"])
+
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1",
+            api_key="secret",
+            model="deepseek-v4-flash:cloud",
+            thinking_mode="disabled",
+        )
+        policy = VergexLlmPolicy(
+            STATIC_PROFILE,
+            provider,
+            config=VergexLlmConfig(
+                atr_stop_multiple=0.25,
+                reward_risk=1.5,
+                range_lookback=24,
+            ),
+            max_provider_calls=1,
+        )
+        with patch(
+            "alpha_backtest_lab.nofx.llm.requests.post",
+            return_value=Response(
+                "open_long", {"symbol": "ETHUSDT", "leverage": 3}
+            ),
+        ) as post:
+            action = policy.decide(snapshot, account, market)[0]
+
+        self.assertLess(action.stop_loss, 95.0)
+        self.assertEqual(102.0, action.take_profit)
+        self.assertGreaterEqual(
+            (action.take_profit - 96.0) / (96.0 - action.stop_loss), 1.5
+        )
+        functions = {
+            tool["function"]["name"]: tool["function"]
+            for tool in post.call_args.kwargs["json"]["tools"]
+        }
+        self.assertEqual(
+            ["ETHUSDT"],
+            functions["open_long"]["parameters"]["properties"]["symbol"]["enum"],
+        )
+
     def test_excluded_symbol_is_an_invalid_llm_response(self):
         snapshot = market_snapshot(excluded=True)
         market = RollingMarketState(
@@ -374,6 +443,64 @@ def market_snapshot(*, excluded: bool = False) -> VergexSnapshot:
         open_orders=(),
         symbols={"BTCUSDT": symbol},
         excluded_symbols=frozenset({"BTCUSDT"}) if excluded else frozenset(),
+        system_prompt_sha256="a" * 64,
+        strategy_rule_sha256="b" * 64,
+        tools_schema_sha256="c" * 64,
+    )
+
+
+def static_market_snapshot() -> VergexSnapshot:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    observed_at = start + timedelta(days=20)
+    closes = (96.0, 100.0, 104.0, 108.0, 104.0, 100.0)
+
+    def series(timeframe: str, minutes: int) -> tuple[Candle, ...]:
+        return tuple(
+            Candle(
+                symbol="ETHUSDT",
+                timeframe=timeframe,
+                timestamp=start + timedelta(minutes=minutes * index),
+                open=closes[index % len(closes)] - 0.2,
+                high=closes[index % len(closes)] + 1.0,
+                low=closes[index % len(closes)] - 1.0,
+                close=closes[index % len(closes)],
+                volume=100 + index,
+                observed_at=observed_at,
+                source_request_id=4,
+            )
+            for index in range(60)
+        )
+
+    fifteen = list(series("15m", 15))
+    fifteen[-1] = replace(
+        fifteen[-1], open=96.0, high=97.0, low=92.0, close=96.5
+    )
+    eth = VergexSymbolSnapshot(
+        symbol="ETHUSDT",
+        current_price=96.0,
+        open_interest_latest=1000,
+        open_interest_average=None,
+        funding_rate=0.0001,
+        timeframes={
+            "15m": TimeframeSnapshot("15m", tuple(fifteen)),
+            "1h": TimeframeSnapshot("1h", series("1h", 60)),
+            "4h": TimeframeSnapshot("4h", series("4h", 240)),
+        },
+        min_order_notional=5,
+        min_order_quantity=0.001,
+    )
+    btc = replace(eth, symbol="BTCUSDT", timeframes={})
+    return VergexSnapshot(
+        request_id=4,
+        captured_at=observed_at,
+        market_time=observed_at,
+        agent_name="static",
+        account={},
+        performance={},
+        positions=(),
+        open_orders=(),
+        symbols={"ETHUSDT": eth, "BTCUSDT": btc},
+        excluded_symbols=frozenset(),
         system_prompt_sha256="a" * 64,
         strategy_rule_sha256="b" * 64,
         tools_schema_sha256="c" * 64,

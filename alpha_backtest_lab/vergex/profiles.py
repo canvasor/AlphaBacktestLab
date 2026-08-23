@@ -3,6 +3,13 @@ from __future__ import annotations
 from .models import AgentProfile
 
 
+STATIC_AUTHORIZED_SYMBOLS = frozenset(
+    f"{base}{quote}"
+    for base in ("ETH", "BNB", "SOL", "HYPE", "ZEC")
+    for quote in ("USDT", "USDC")
+)
+
+
 AI500_PROFILE = AgentProfile(
     agent_name="ai500",
     decision_timeframe="15m",

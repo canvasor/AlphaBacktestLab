@@ -12,6 +12,7 @@ from alpha_backtest_lab.nofx.indicators import BarFeatures, build_features
 from .account import PortfolioSnapshot
 from .actions import VergexAction
 from .models import AgentProfile, VergexSnapshot, VergexSymbolSnapshot
+from .profiles import STATIC_AUTHORIZED_SYMBOLS
 
 
 @dataclass(frozen=True)
@@ -937,11 +938,7 @@ class HighOiNetflowTrendStrategy:
 class StaticRangeReversalStrategy:
     """Trade fixed-universe range edges using completed-candle confirmations."""
 
-    AUTHORIZED_SYMBOLS = frozenset(
-        f"{base}{quote}"
-        for base in ("ETH", "BNB", "SOL", "HYPE", "ZEC")
-        for quote in ("USDT", "USDC")
-    )
+    AUTHORIZED_SYMBOLS = STATIC_AUTHORIZED_SYMBOLS
 
     def __init__(self, config: StaticRangeStrategyConfig | None = None) -> None:
         self.config = config or StaticRangeStrategyConfig()

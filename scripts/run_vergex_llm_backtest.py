@@ -49,6 +49,7 @@ from alpha_backtest_lab.vergex.strategy import (
     HighOiStrategyConfig,
     HugeIncreaseStrategyConfig,
     NexusStrategyConfig,
+    StaticRangeStrategyConfig,
 )
 from alpha_backtest_lab.vergex.walkforward import account_config
 
@@ -62,7 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", default="alpha_backtest_lab.sqlite")
     parser.add_argument(
-        "--agent", required=True, choices=("ai500", "Nexus", "hugeincrease", "highoi")
+        "--agent",
+        required=True,
+        choices=("ai500", "Nexus", "hugeincrease", "highoi", "static"),
     )
     parser.add_argument("--walkforward-report", required=True)
     parser.add_argument("--external-audit")
@@ -140,11 +143,28 @@ def main() -> int:
     account = account_config(profile, strategy)
     llm_config = VergexLlmConfig(
         strategy_version=args.llm_strategy_version,
-        atr_stop_multiple=strategy.atr_stop_multiple,
-        reward_risk=float(getattr(strategy, "reward_risk", 2.0)),
+        atr_stop_multiple=float(
+            getattr(
+                strategy,
+                "atr_stop_multiple",
+                getattr(strategy, "stop_atr_buffer", 1.0),
+            )
+        ),
+        reward_risk=float(
+            getattr(
+                strategy,
+                "reward_risk",
+                getattr(strategy, "minimum_reward_risk", 2.0),
+            )
+        ),
         risk_fraction=strategy.risk_fraction,
         risk_sizing_buffer=strategy.risk_sizing_buffer,
         max_notional_fraction=strategy.max_notional_fraction,
+        range_lookback=(
+            strategy.range_lookback
+            if isinstance(strategy, StaticRangeStrategyConfig)
+            else None
+        ),
     )
     cache_path = Path(args.cache)
     _enforce_cache_limit(cache_path, args.max_cache_mib)
@@ -310,6 +330,8 @@ def _strategy_config(agent: str, parameters: dict[str, Any]):
         return HugeIncreaseStrategyConfig(**parameters)
     if agent == "highoi":
         return HighOiStrategyConfig(**parameters)
+    if agent == "static":
+        return StaticRangeStrategyConfig(**parameters)
     raise ValueError(f"unsupported Vergex LLM agent: {agent}")
 
 

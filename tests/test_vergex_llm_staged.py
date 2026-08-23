@@ -14,7 +14,7 @@ from scripts.run_vergex_llm_staged import (
 
 
 class VergexLlmStagedTest(unittest.TestCase):
-    def test_parser_accepts_highoi(self):
+    def test_parser_accepts_highoi_and_static(self):
         from scripts.run_vergex_llm_staged import build_parser
 
         args = build_parser().parse_args(
@@ -28,6 +28,16 @@ class VergexLlmStagedTest(unittest.TestCase):
         )
 
         self.assertEqual("highoi", args.agent)
+        static_args = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--execute-llm",
+            ]
+        )
+        self.assertEqual("static", static_args.agent)
 
     def test_batch_command_preserves_agent_report_and_budget(self):
         args = Namespace(

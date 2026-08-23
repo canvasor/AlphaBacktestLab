@@ -31,6 +31,7 @@ from .compact_prompt import (
     VergexCompactPromptBuilder,
 )
 from .models import AgentProfile, VergexSnapshot
+from .profiles import STATIC_AUTHORIZED_SYMBOLS
 
 
 VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v3"
@@ -50,11 +51,14 @@ class VergexLlmConfig:
     risk_fraction: float = 0.005
     risk_sizing_buffer: float = 0.95
     max_notional_fraction: float = 0.5
+    range_lookback: int | None = None
     max_actions_per_decision: int = 3
 
     def __post_init__(self) -> None:
         if self.strategy_version not in VERGEX_LLM_STRATEGY_VERSIONS:
             raise ValueError(f"unsupported Vergex LLM strategy: {self.strategy_version}")
+        if self.range_lookback is not None and self.range_lookback < 12:
+            raise ValueError("range_lookback must be at least 12")
 
 
 class VergexLlmPolicy:
@@ -119,6 +123,8 @@ class VergexLlmPolicy:
             )
             user_prompt = self.prompt_builder.render_payload(payload)
             candidate_symbols = set(snapshot.symbols) - set(snapshot.excluded_symbols)
+            if self.profile.agent_name == "static":
+                candidate_symbols &= STATIC_AUTHORIZED_SYMBOLS
             position_symbols = {position.symbol for position in account.positions}
             tools = action_tools(
                 self.profile,
@@ -239,7 +245,11 @@ class VergexLlmPolicy:
             "errors": self._errors,
             "decision_samples": self._samples,
             "compact_prompt": self.prompt_builder.stats(),
-            "risk_management": "deterministic_account_atr",
+            "risk_management": (
+                "deterministic_range_atr"
+                if self.profile.agent_name == "static"
+                else "deterministic_account_atr"
+            ),
         }
         if provider_eligible:
             result["average_estimated_prompt_tokens"] = round(
@@ -263,6 +273,7 @@ class VergexLlmPolicy:
             "risk_fraction": self.config_value.risk_fraction,
             "risk_sizing_buffer": self.config_value.risk_sizing_buffer,
             "max_notional_fraction": self.config_value.max_notional_fraction,
+            "range_lookback": self.config_value.range_lookback,
         }
 
     def state_dict(self) -> dict[str, Any]:
@@ -375,6 +386,18 @@ def compact_system_prompt(
             "flow permits only a long and negative flow permits only a short. Missing, weak or "
             "price-conflicting flow means watch. Open-interest changes, when present, are optional "
             "confirmation and must never override price trend. Apply the price rules symmetrically."
+        )
+    elif profile.agent_name == "static":
+        strategy = (
+            "Trade range-edge reversals only in ETH, BNB, SOL, HYPE and ZEC quote pairs marked "
+            "eligible. Use `range.windows` to confirm a stable 12-48 bar 1h range; require tangled "
+            "1h/4h EMA20 and EMA50 plus flat EMA slope, and prefer contracting `range.atr_ratio`. "
+            "A long is permitted only in the lower 25% of a valid range after at least two of: "
+            "15m lower rejection wick or bullish engulfing, RSI below 35 turning up, negative MACD "
+            "becoming less negative, or positive captured netflow. A short mirrors these rules in "
+            "the upper 25%, using RSI above 65 turning down, weakening positive MACD, an upper "
+            "rejection, or rising OI while price stalls. Never enter near the midpoint or after a "
+            "completed 1h range break; missing or conflicting range evidence means watch."
         )
     else:
         raise ValueError(f"unsupported Vergex LLM profile: {profile.agent_name}")
@@ -586,17 +609,47 @@ def _managed_open(
     if price is None or price <= 0 or atr is None or not math.isfinite(atr) or atr <= 0:
         raise VergexActionError("managed_risk_unavailable", str(action.symbol))
     distance = atr * config.atr_stop_multiple
-    if action.name == "open_long":
-        stop = price - distance
-        target = price + distance * config.reward_risk
+    if profile.agent_name == "static":
+        bars = market.to_dataset().series(str(action.symbol), "1h")
+        lookback = config.range_lookback or 24
+        if len(bars) < lookback:
+            raise VergexActionError("managed_risk_unavailable", "static_range")
+        recent = bars[-lookback:]
+        range_low = min(candle.low for candle in recent)
+        range_high = max(candle.high for candle in recent)
+        midpoint = (range_low + range_high) / 2
+        if action.name == "open_long":
+            stop = range_low - distance
+            target = midpoint
+            risk_distance = price - stop
+            reward_distance = target - price
+        else:
+            stop = range_high + distance
+            target = midpoint
+            risk_distance = stop - price
+            reward_distance = price - target
+        if (
+            not range_low <= price <= range_high
+            or risk_distance <= 0
+            or reward_distance / risk_distance < config.reward_risk
+        ):
+            raise VergexActionError("managed_risk_unavailable", "static_range_rr")
     else:
-        stop = price + distance
-        target = price - distance * config.reward_risk
+        risk_distance = distance
+        if action.name == "open_long":
+            stop = price - distance
+            target = price + distance * config.reward_risk
+        else:
+            stop = price + distance
+            target = price - distance * config.reward_risk
     quantity = min(
-        account.equity * config.risk_fraction * config.risk_sizing_buffer / distance,
+        account.equity
+        * config.risk_fraction
+        * config.risk_sizing_buffer
+        / risk_distance,
         account.equity * config.max_notional_fraction / price,
     )
-    if quantity <= 0 or not math.isfinite(quantity):
+    if target <= 0 or stop <= 0 or quantity <= 0 or not math.isfinite(quantity):
         raise VergexActionError("managed_risk_unavailable", "quantity")
     return replace(
         action,

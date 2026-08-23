@@ -6,11 +6,12 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from alpha_backtest_lab.market import Candle, RollingMarketState
+from alpha_backtest_lab.market import Candle, MarketDataset, RollingMarketState
 from alpha_backtest_lab.nofx.indicators import BarFeatures, build_features
 
 from .account import PortfolioSnapshot
 from .models import AgentProfile, VergexSnapshot
+from .profiles import STATIC_AUTHORIZED_SYMBOLS
 
 
 COMPACT_PROMPT_VERSION = "vergex-compact-v1"
@@ -111,8 +112,11 @@ class VergexCompactPromptBuilder:
                 -self.config.recent_decision_bars :
             ]
             metadata = source.metadata
+            eligible = symbol not in snapshot.excluded_symbols
+            if profile.agent_name == "static":
+                eligible = eligible and symbol in STATIC_AUTHORIZED_SYMBOLS
             symbol_payload = {
-                "eligible": symbol not in snapshot.excluded_symbols,
+                "eligible": eligible,
                 "px": _number(source.current_price),
                 "score": _number(source.ai500_score),
                 "funding": _number(source.funding_rate),
@@ -127,6 +131,13 @@ class VergexCompactPromptBuilder:
             if profile.agent_name == "highoi":
                 symbol_payload["signal_flow"] = _number(
                     metadata.get("signal_flow_usd")
+                )
+            if profile.agent_name == "static":
+                symbol_payload["range"] = _static_range_state(
+                    symbol,
+                    dataset,
+                    features.get((symbol, "1h"), ()),
+                    source.current_price,
                 )
             symbols[symbol] = symbol_payload
         return {
@@ -216,6 +227,45 @@ def _feature_row(current: BarFeatures, previous: BarFeatures | None) -> dict[str
         "return_pct": _number(
             (candle.close / previous.candle.close - 1) * 100
             if previous and previous.candle.close
+            else None
+        ),
+    }
+
+
+def _static_range_state(
+    symbol: str,
+    dataset: MarketDataset,
+    hourly_features: tuple[BarFeatures, ...],
+    price: float | None,
+) -> dict[str, Any]:
+    bars = dataset.series(symbol, "1h")
+    windows: dict[str, dict[str, float | None]] = {}
+    for lookback in (12, 24, 48):
+        if len(bars) < lookback:
+            continue
+        recent = bars[-lookback:]
+        low = min(candle.low for candle in recent)
+        high = max(candle.high for candle in recent)
+        width = high - low
+        windows[str(lookback)] = {
+            "low": _number(low),
+            "high": _number(high),
+            "mid": _number((low + high) / 2),
+            "position_pct": _number(
+                (price - low) / width * 100
+                if price is not None and width > 0
+                else None
+            ),
+        }
+    latest_atr = hourly_features[-1].atr14 if hourly_features else None
+    reference_atr = hourly_features[-6].atr14 if len(hourly_features) >= 6 else None
+    return {
+        "windows": windows,
+        "atr14": _number(latest_atr),
+        "atr14_reference_5h": _number(reference_atr),
+        "atr_ratio": _number(
+            latest_atr / reference_atr
+            if latest_atr is not None and reference_atr not in {None, 0}
             else None
         ),
     }
