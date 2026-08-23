@@ -397,7 +397,9 @@ def compact_system_prompt(
             "becoming less negative, or positive captured netflow. A short mirrors these rules in "
             "the upper 25%, using RSI above 65 turning down, weakening positive MACD, an upper "
             "rejection, or rising OI while price stalls. Never enter near the midpoint or after a "
-            "completed 1h range break; missing or conflicting range evidence means watch."
+            "completed 1h range break; missing or conflicting range evidence means watch. Return "
+            "exactly one tool call per decision. When watching, choose only the single most "
+            "relevant eligible symbol instead of emitting one watch call for every symbol."
         )
     else:
         raise ValueError(f"unsupported Vergex LLM profile: {profile.agent_name}")

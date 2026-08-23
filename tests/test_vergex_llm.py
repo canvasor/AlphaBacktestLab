@@ -100,6 +100,8 @@ class VergexLlmTest(unittest.TestCase):
         self.assertIn("upper 25%", prompt_text)
         self.assertIn("ETH, BNB, SOL, HYPE and ZEC", prompt_text)
         self.assertIn("completed 1h range break", prompt_text)
+        self.assertIn("exactly one tool call per decision", prompt_text)
+        self.assertIn("instead of emitting one watch call for every symbol", prompt_text)
         with self.assertRaisesRegex(ValueError, "not defined"):
             compact_system_prompt(STATIC_PROFILE, VERGEX_LLM_STRATEGY_V2)
 
