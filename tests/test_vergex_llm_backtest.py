@@ -29,6 +29,13 @@ from alpha_backtest_lab.vergex.strategy import (
 
 
 class VergexLlmBacktestTest(unittest.TestCase):
+    def test_default_output_budget_avoids_observed_static_truncation(self):
+        args = build_parser().parse_args(
+            ["--agent", "static", "--walkforward-report", "static.json"]
+        )
+
+        self.assertEqual(4096, args.max_output_tokens)
+
     def test_full_history_window_is_explicitly_research_only(self):
         frozen = {
             "split": {

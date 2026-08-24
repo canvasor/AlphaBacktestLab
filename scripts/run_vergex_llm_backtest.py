@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-bars-per-series", type=int, default=512)
     parser.add_argument("--recent-decision-bars", type=int, default=6)
     parser.add_argument("--max-estimated-prompt-tokens", type=int, default=10_000)
-    parser.add_argument("--max-output-tokens", type=int, default=1024)
+    parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--llm-thinking-mode", choices=("disabled", "enabled"), default="disabled")
     parser.add_argument(
         "--llm-strategy-version",
