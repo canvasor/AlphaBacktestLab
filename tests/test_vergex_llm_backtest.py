@@ -9,6 +9,11 @@ from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
 )
+from alpha_backtest_lab.vergex.sampling import (
+    StaticCandidateDecisionSelector,
+    StaticCandidateSample,
+    static_candidate_probe_config,
+)
 from scripts.run_vergex_llm_backtest import (
     TimeStratifiedDecisionSelector,
     _force_research_only_gate,
@@ -110,6 +115,95 @@ class VergexLlmBacktestTest(unittest.TestCase):
 
         with self.assertRaisesRegex(SystemExit, "requires"):
             _validate_args(args)
+
+    def test_static_candidate_research_is_isolated_and_development_only(self):
+        non_static = build_parser().parse_args(
+            [
+                "--agent",
+                "ai500",
+                "--walkforward-report",
+                "ai500.json",
+                "--research-development-only",
+                "--research-static-candidates",
+            ]
+        )
+        without_development = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--research-static-candidates",
+            ]
+        )
+
+        with self.assertRaisesRegex(SystemExit, "agent static"):
+            _validate_args(non_static)
+        with self.assertRaisesRegex(SystemExit, "development-only"):
+            _validate_args(without_development)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(
+                    [
+                        "--agent",
+                        "static",
+                        "--walkforward-report",
+                        "static.json",
+                        "--research-stratified",
+                        "--research-static-candidates",
+                    ]
+                )
+
+    def test_static_candidate_probe_relaxes_only_diagnostic_entry_evidence(self):
+        frozen = StaticRangeStrategyConfig(
+            range_edge_fraction=0.2,
+            rsi_low=30,
+            rsi_high=70,
+            wick_body_ratio=2.5,
+            minimum_confirmations=2,
+            require_atr_contraction=True,
+        )
+
+        probe = static_candidate_probe_config(frozen)
+
+        self.assertEqual(0.25, probe.range_edge_fraction)
+        self.assertEqual(2.0, probe.wick_body_ratio)
+        self.assertEqual(30, probe.rsi_low)
+        self.assertEqual(70, probe.rsi_high)
+        self.assertEqual(2, probe.minimum_confirmations)
+        self.assertTrue(probe.require_atr_contraction)
+        self.assertEqual(2, frozen.minimum_confirmations)
+        self.assertTrue(frozen.require_atr_contraction)
+
+    def test_static_candidate_selector_is_bounded_and_uses_stratum_midpoints(self):
+        start = datetime(2026, 5, 1, tzinfo=UTC)
+        candidates = (
+            StaticCandidateSample(-1, 1, start + timedelta(minutes=1), "ETHUSDT", "long"),
+            StaticCandidateSample(-1, 2, start + timedelta(minutes=4), "SOLUSDT", "short"),
+            StaticCandidateSample(-1, 3, start + timedelta(minutes=14), "BNBUSDT", "long"),
+            StaticCandidateSample(-1, 4, start + timedelta(minutes=19), "ZECUSDT", "short"),
+        )
+        selector = StaticCandidateDecisionSelector.from_candidates(
+            candidates,
+            start=start.isoformat(),
+            end=(start + timedelta(minutes=20)).isoformat(),
+            sample_count=2,
+        )
+
+        self.assertEqual([2, 3], [sample.request_id for sample in selector.samples])
+        self.assertTrue(selector(start + timedelta(minutes=4)))
+        self.assertFalse(selector(start + timedelta(minutes=4)))
+        self.assertTrue(selector(start + timedelta(minutes=14)))
+        report = selector.report()
+        self.assertEqual(2, report["selected_decisions"])
+        self.assertEqual(0, report["empty_strata"])
+        self.assertEqual(2, report["matched_decisions"])
+        self.assertEqual("static_candidate_stratified_development", report["mode"])
+        self.assertNotIn("rsi_low", report["probe_parameters"])
+        self.assertIn(
+            "captured_institution_netflow",
+            report["probe_parameters"]["evidence_sources"],
+        )
 
     def test_time_stratified_selector_uses_midpoints_without_future_selection(self):
         start = datetime(2026, 5, 1, tzinfo=UTC)

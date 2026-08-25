@@ -44,6 +44,7 @@ from alpha_backtest_lab.vergex.llm import (
     VergexLlmPolicy,
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
+from alpha_backtest_lab.vergex.sampling import StaticCandidateDecisionSelector
 from alpha_backtest_lab.vergex.source import VergexRequestSource
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
@@ -87,12 +88,21 @@ def build_parser() -> argparse.ArgumentParser:
             "Results are always research-only and cannot pass deployment gate."
         ),
     )
-    parser.add_argument(
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument(
         "--research-stratified",
         action="store_true",
         help=(
             "Within development-only research, update all sequential market/account state but "
             "call the LLM only at max-decisions evenly spaced time anchors."
+        ),
+    )
+    sampling.add_argument(
+        "--research-static-candidates",
+        action="store_true",
+        help=(
+            "Within development-only Static research, make a bounded first pass that keeps "
+            "one range-edge candidate per time stratum, then call the LLM at those times."
         ),
     )
     parser.add_argument("--batch-size", type=int, default=4)
@@ -137,13 +147,6 @@ def main() -> int:
         research_full_history=args.research_full_history,
         research_development_only=args.research_development_only,
     )
-    decision_selector = (
-        TimeStratifiedDecisionSelector.from_window(
-            str(window["start"]), str(window["end"]), args.max_decisions
-        )
-        if args.research_stratified
-        else None
-    )
     external_audit = (
         _load_external_audit(
             Path(args.external_audit),
@@ -157,6 +160,29 @@ def main() -> int:
     )
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     account = account_config(profile, strategy)
+    if args.research_static_candidates:
+        if not isinstance(strategy, StaticRangeStrategyConfig):
+            raise SystemExit("Static candidate sampling requires the static strategy")
+        decision_selector = StaticCandidateDecisionSelector.from_requests(
+            _with_progress(
+                source.iter_requests(start=window["start"], end=window["end"]),
+                every=args.progress_every,
+                label="candidate scan",
+            ),
+            start=str(window["start"]),
+            end=str(window["end"]),
+            sample_count=args.max_decisions,
+            allowed_system_prompt_sha256=tuple(frozen["versions"]),
+            profile=profile,
+            strategy_config=strategy,
+            max_bars_per_series=args.max_bars_per_series,
+        )
+    elif args.research_stratified:
+        decision_selector = TimeStratifiedDecisionSelector.from_window(
+            str(window["start"]), str(window["end"]), args.max_decisions
+        )
+    else:
+        decision_selector = None
     llm_config = VergexLlmConfig(
         strategy_version=args.llm_strategy_version,
         atr_stop_multiple=float(
@@ -256,6 +282,7 @@ def main() -> int:
             end=window["end"],
         ),
         every=args.progress_every,
+        label="replay scan",
     )
     try:
         result = run_vergex_counterfactual(
@@ -406,7 +433,8 @@ class TimeStratifiedDecisionSelector:
 
 
 def _decision_sampling_report(
-    selector: TimeStratifiedDecisionSelector | None, requested_decisions: int
+    selector: TimeStratifiedDecisionSelector | StaticCandidateDecisionSelector | None,
+    requested_decisions: int,
 ) -> dict[str, object]:
     if selector is not None:
         return selector.report()
@@ -557,10 +585,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--recent-decision-bars must be between 1 and 12")
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
-    if args.research_stratified and not args.research_development_only:
+    if (
+        args.research_stratified or args.research_static_candidates
+    ) and not args.research_development_only:
         raise SystemExit(
-            "--research-stratified requires --research-development-only"
+            "research sampling requires --research-development-only"
         )
+    if args.research_static_candidates and args.agent != "static":
+        raise SystemExit("--research-static-candidates requires --agent static")
 
 
 def _enforce_cache_limit(path: Path, maximum_mib: float) -> None:
@@ -568,10 +600,16 @@ def _enforce_cache_limit(path: Path, maximum_mib: float) -> None:
         raise SystemExit(f"LLM cache exceeds configured {maximum_mib:g} MiB limit: {path}")
 
 
-def _with_progress(items: Iterable[T], *, every: int) -> Iterator[T]:
+def _with_progress(
+    items: Iterable[T], *, every: int, label: str = "request scan"
+) -> Iterator[T]:
     for index, item in enumerate(items, 1):
         if every > 0 and index % every == 0:
-            print(f"processed {index} bounded request bodies", file=sys.stderr, flush=True)
+            print(
+                f"{label}: processed {index} bounded request bodies",
+                file=sys.stderr,
+                flush=True,
+            )
         yield item
 
 
