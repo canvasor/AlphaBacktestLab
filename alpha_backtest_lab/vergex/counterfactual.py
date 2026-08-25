@@ -66,6 +66,7 @@ def run_vergex_counterfactual(
     max_bars_per_series: int = 512,
     max_decisions: int | None = None,
     decision_selector: Callable[[datetime], bool] | None = None,
+    drain_after_decision_limit: bool = False,
 ) -> VergexCounterfactualResult:
     if not policies:
         raise ValueError("at least one policy is required")
@@ -100,6 +101,7 @@ def run_vergex_counterfactual(
     last_request_id: int | None = None
     first_market_time: datetime | None = None
     last_market_time: datetime | None = None
+    decision_limit_recorded = False
     for request in requests:
         counters["requests_seen"] += 1
         request_version = hashlib.sha256(request.system_prompt.encode("utf-8")).hexdigest()
@@ -162,8 +164,13 @@ def run_vergex_counterfactual(
             continue
         counters["decision_bars_observed"] += 1
         if max_decisions is not None and counters["decision_requests"] >= max_decisions:
-            counters["decision_limit_reached"] += 1
-            break
+            if not decision_limit_recorded:
+                counters["decision_limit_reached"] += 1
+                decision_limit_recorded = True
+            if not drain_after_decision_limit:
+                break
+            counters["decision_bars_after_limit"] += 1
+            continue
         if decision_selector is not None and not decision_selector(snapshot.market_time):
             counters["decision_bars_sampled_out"] += 1
             continue

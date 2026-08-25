@@ -294,6 +294,7 @@ def main() -> int:
             max_bars_per_series=args.max_bars_per_series,
             max_decisions=args.max_decisions,
             decision_selector=decision_selector,
+            drain_after_decision_limit=decision_selector is not None,
         )
     finally:
         cache.close()
@@ -340,6 +341,7 @@ def main() -> int:
             "max_estimated_prompt_tokens": args.max_estimated_prompt_tokens,
             "max_decisions": args.max_decisions,
             "max_provider_calls": args.max_provider_calls,
+            "drain_after_decision_limit": decision_selector is not None,
             "source_db_mode": "read-only/query-only; keyset body batches <= 8",
             "walkforward_report": args.walkforward_report,
             "external_audit": args.external_audit,

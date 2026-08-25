@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from dataclasses import replace
+from datetime import UTC, datetime
 
 from alpha_backtest_lab.vergex.account import PortfolioConfig
 from alpha_backtest_lab.vergex.counterfactual import run_vergex_counterfactual
@@ -110,6 +112,55 @@ class VergexCounterfactualTest(unittest.TestCase):
         self.assertEqual(1, result.data_stats["decision_bars_sampled_out"])
         self.assertNotIn("decision_requests", result.data_stats)
         self.assertGreater(result.data_stats["completed_bars_observed"], 0)
+
+    def test_can_drain_market_after_decision_limit_without_calling_policy(self):
+        requests = [
+            request_at(3, "12-31 23:55", 7),
+            request_at(8, "01-01 00:00", 8),
+            request_at(13, "01-01 00:05", 9),
+        ]
+        version = hashlib.sha256(requests[0].system_prompt.encode("utf-8")).hexdigest()
+        policy = WatchPolicy()
+
+        result = run_vergex_counterfactual(
+            requests,
+            profile=NEXUS_PROFILE,
+            policies={"watch": policy},
+            account_config=PortfolioConfig(execution_timeframe="5m"),
+            system_prompt_sha256=version,
+            max_decisions=1,
+            drain_after_decision_limit=True,
+        )
+
+        self.assertEqual(1, policy.decisions)
+        self.assertEqual(3, result.data_stats["requests_seen"])
+        self.assertEqual(1, result.data_stats["decision_limit_reached"])
+        self.assertEqual(2, result.data_stats["decision_bars_after_limit"])
+        self.assertEqual("2026-01-01T00:13:00+00:00", result.data_stats["last_market_at"])
+
+
+def request_at(minute: int, candle_time: str, request_id: int):
+    rendered = prompt(candle_time=candle_time).replace(
+        "**Timestamp**: 2026-01-01 00:03:00 UTC",
+        f"**Timestamp**: 2026-01-01 00:{minute:02d}:00 UTC",
+    )
+    forming_start = minute - 3
+    rendered = rendered.replace(
+        "2026-01-01 00:00 UTC -> 2026-01-01 00:05 UTC (5m)",
+        (
+            f"2026-01-01 00:{forming_start:02d} UTC -> "
+            f"2026-01-01 00:{forming_start + 5:02d} UTC (5m)"
+        ),
+    )
+    base = request(rendered)
+    market_time = datetime(2026, 1, 1, 0, minute, tzinfo=UTC)
+    return replace(
+        base,
+        id=request_id,
+        created_at=market_time,
+        request_id=f"r{request_id}",
+        market_timestamp=market_time.isoformat(),
+    )
 
 
 if __name__ == "__main__":
