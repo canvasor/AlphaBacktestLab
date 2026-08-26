@@ -194,3 +194,26 @@ SOL 及多空两侧。7 个选中 request ID 与上一轮 50 个样本不重合�
 下一步固定运行这 7 个真实请求，不通过放宽规则或改变窗口来凑满 10 条。只有响应
 有效率达到 100%、`finish_reason=stop`、prompt 低于 10,000 tokens 且产生新的合理
 开仓，才进入 30-50 次开发区扩大验证；否则停止 Static v2，不读取 frozen OOS。
+
+### 2026-08-26 Static 候选探针 v2 LLM 结果
+
+7 个新样本在干净提交 `f8a1ee7` 上以 logout-safe 后台作业完成。报告
+`reports/vergex/static-llm-candidates-v2-novel-7.json` 的 SHA256 为
+`8970bc3a0ff8b6c56de2c36fbb3b278d58a6e6737ea12dec5d8a7866cc5605bc`；36 KiB
+cache 的 SHA256 为 `f76946395121382740670009f221dee5c2b38e9edef38f3635ba82a5e1bdf302`。
+
+- 7/7 响应有效，7/7 `finish_reason=stop`，provider 调用 7、错误 0；模型为
+  `deepseek-v4-flash:cloud`、thinking disabled。
+- 平均估算 prompt 9,087 tokens，最大 9,378，低于 10,000 硬上限；实际输入
+  42,850、输出 5,229、总计 48,079 tokens。
+- 动作全部为 `watch`，开仓和成交均为 0，收益 0；LLM 有效率、prompt 数据和
+  最大回撤检查通过，但交易数、正收益、PF 和 2 倍成本检查失败。
+- 模型的 `watch` symbol 仅 1/7 与探针候选一致。零调用分类报告
+  `reports/vergex/static-llm-candidates-v2-novel-7-watch-reasons.json` 的 SHA256 为
+  `0ab5811887781bf341fd846c1b8fb1448abb2d9d49fc187624fe012fd33590da`；候选 symbol
+  段落的互斥主因是区间边缘不匹配 2、确认不足 2、reasoning 缺失 2、未归类 1。
+
+因此 Static v2 不进入 30-50 次扩大验证，不读取 frozen OOS，也不启动持续模拟盘。
+若以后重开该研究方向，应把“市场时点筛选”和“多标的 LLM 实际关注对象”作为两个
+独立问题：先冻结显式候选聚焦的新版 prompt/策略版本并重新做零调用预检，不能在
+当前 v2 上继续放宽市场阈值或把已有开发响应当作独立收益证据。

@@ -11,6 +11,10 @@ from scripts.analyze_vergex_watch_reasons import analyze_watch_reasons
 
 class VergexWatchAnalysisTest(unittest.TestCase):
     def test_classifies_candidate_section_and_validates_cached_action(self):
+        report = sample_report()
+        report["run"]["decision_sampling"]["mode"] = (
+            "static_candidate_v2_stratified_development"
+        )
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "cache.sqlite"
             create_cache(
@@ -24,9 +28,13 @@ class VergexWatchAnalysisTest(unittest.TestCase):
                 ],
             )
 
-            result = analyze_watch_reasons(sample_report(), cache_path)
+            result = analyze_watch_reasons(report, cache_path)
 
         self.assertEqual(0, result["analysis"]["llm_calls"])
+        self.assertEqual(
+            "static_candidate_v2_stratified_development",
+            result["analysis"]["sampling_mode"],
+        )
         self.assertEqual(1, result["summary"]["watch_decisions"])
         self.assertEqual(
             {"edge_mismatch": 1}, result["summary"]["watch_primary_reasons"]

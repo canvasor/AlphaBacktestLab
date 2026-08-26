@@ -62,6 +62,12 @@ REASON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+STATIC_CANDIDATE_MODES = frozenset(
+    {
+        "static_candidate_stratified_development",
+        "static_candidate_v2_stratified_development",
+    }
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -100,7 +106,8 @@ def analyze_watch_reasons(
     policy = report.get("policies", {}).get("llm", {})
     selected = sampling.get("selected", [])
     decisions = policy.get("decision_samples", [])
-    if sampling.get("mode") != "static_candidate_stratified_development":
+    sampling_mode = sampling.get("mode")
+    if sampling_mode not in STATIC_CANDIDATE_MODES:
         raise ValueError("report is not a Static candidate development run")
     if window.get("kind") != "development_research" or window.get(
         "deployment_eligible"
@@ -165,6 +172,7 @@ def analyze_watch_reasons(
             "scope": "candidate_symbol_section_only",
             "classification": "deterministic_regex_multilabel_with_ordered_primary_reason",
             "cache_alignment": "sequential_created_at_then_rowid",
+            "sampling_mode": sampling_mode,
             "development_only": True,
             "deployment_eligible": False,
         },
