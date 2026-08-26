@@ -44,7 +44,11 @@ from alpha_backtest_lab.vergex.llm import (
     VergexLlmPolicy,
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
-from alpha_backtest_lab.vergex.sampling import StaticCandidateDecisionSelector
+from alpha_backtest_lab.vergex.sampling import (
+    STATIC_CANDIDATE_PROBE_V1_VERSION,
+    STATIC_CANDIDATE_PROBE_V2_VERSION,
+    StaticCandidateDecisionSelector,
+)
 from alpha_backtest_lab.vergex.source import VergexRequestSource
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
@@ -105,6 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
             "one range-edge candidate per time stratum, then call the LLM at those times."
         ),
     )
+    sampling.add_argument(
+        "--research-static-candidates-v2",
+        action="store_true",
+        help=(
+            "Within development-only Static research, select prompt-aligned 12/24/48h "
+            "range candidates with EMA regime and reversal confirmations."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int, default=10)
     parser.add_argument("--max-provider-calls", type=int, default=10)
@@ -160,9 +172,14 @@ def main() -> int:
     )
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     account = account_config(profile, strategy)
-    if args.research_static_candidates:
+    if args.research_static_candidates or args.research_static_candidates_v2:
         if not isinstance(strategy, StaticRangeStrategyConfig):
             raise SystemExit("Static candidate sampling requires the static strategy")
+        probe_version = (
+            STATIC_CANDIDATE_PROBE_V2_VERSION
+            if args.research_static_candidates_v2
+            else STATIC_CANDIDATE_PROBE_V1_VERSION
+        )
         decision_selector = StaticCandidateDecisionSelector.from_requests(
             _with_progress(
                 source.iter_requests(start=window["start"], end=window["end"]),
@@ -176,6 +193,7 @@ def main() -> int:
             profile=profile,
             strategy_config=strategy,
             max_bars_per_series=args.max_bars_per_series,
+            probe_version=probe_version,
         )
     elif args.research_stratified:
         decision_selector = TimeStratifiedDecisionSelector.from_window(
@@ -259,6 +277,8 @@ def main() -> int:
             "cache_limit_mib": args.max_cache_mib,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
+        if args.output:
+            write_json_artifact(Path(args.output), summary)
         cache.close()
         return 0
     if not args.execute_llm:
@@ -587,14 +607,15 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--recent-decision-bars must be between 1 and 12")
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
-    if (
-        args.research_stratified or args.research_static_candidates
-    ) and not args.research_development_only:
+    candidate_sampling = (
+        args.research_static_candidates or args.research_static_candidates_v2
+    )
+    if (args.research_stratified or candidate_sampling) and not args.research_development_only:
         raise SystemExit(
             "research sampling requires --research-development-only"
         )
-    if args.research_static_candidates and args.agent != "static":
-        raise SystemExit("--research-static-candidates requires --agent static")
+    if candidate_sampling and args.agent != "static":
+        raise SystemExit("Static candidate sampling requires --agent static")
 
 
 def _enforce_cache_limit(path: Path, maximum_mib: float) -> None:

@@ -7,6 +7,7 @@ from typing import Iterable
 
 from alpha_backtest_lab.capture import CapturedRequest
 from alpha_backtest_lab.market import Candle, MarketDataset, RollingMarketState
+from alpha_backtest_lab.nofx.indicators import BarFeatures, build_features
 
 from .models import AgentProfile, VergexSnapshot
 from .parser import VergexPromptError, parse_vergex_prompt
@@ -14,7 +15,13 @@ from .profiles import STATIC_AUTHORIZED_SYMBOLS
 from .strategy import StaticRangeStrategyConfig
 
 
-STATIC_CANDIDATE_PROBE_VERSION = "static-range-candidate-probe-v1"
+STATIC_CANDIDATE_PROBE_V1_VERSION = "static-range-candidate-probe-v1"
+STATIC_CANDIDATE_PROBE_V2_VERSION = "static-range-candidate-probe-v2"
+STATIC_CANDIDATE_PROBE_VERSION = STATIC_CANDIDATE_PROBE_V1_VERSION
+STATIC_CANDIDATE_PROBE_VERSIONS = (
+    STATIC_CANDIDATE_PROBE_V1_VERSION,
+    STATIC_CANDIDATE_PROBE_V2_VERSION,
+)
 
 
 @dataclass(frozen=True)
@@ -38,11 +45,15 @@ class StaticCandidateDecisionSelector:
         requested_decisions: int,
         probe_config: StaticRangeStrategyConfig,
         source_scan: dict[str, int],
+        probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
     ) -> None:
+        if probe_version not in STATIC_CANDIDATE_PROBE_VERSIONS:
+            raise ValueError(f"unsupported Static candidate probe: {probe_version}")
         self.samples = samples
         self.requested_decisions = requested_decisions
         self.probe_config = probe_config
         self.source_scan = source_scan
+        self.probe_version = probe_version
         self._selected_times = {sample.market_time for sample in samples}
         self._matched_times: set[datetime] = set()
 
@@ -58,13 +69,23 @@ class StaticCandidateDecisionSelector:
         profile: AgentProfile,
         strategy_config: StaticRangeStrategyConfig,
         max_bars_per_series: int,
+        probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
     ) -> "StaticCandidateDecisionSelector":
         if profile.agent_name != "static":
             raise ValueError("Static candidate sampling requires the static profile")
         allowed_versions = frozenset(allowed_system_prompt_sha256)
         if not allowed_versions:
             raise ValueError("Static candidate sampling requires frozen prompt versions")
-        probe_config = static_candidate_probe_config(strategy_config)
+        if probe_version not in STATIC_CANDIDATE_PROBE_VERSIONS:
+            raise ValueError(f"unsupported Static candidate probe: {probe_version}")
+        probe_config = static_candidate_probe_config(
+            strategy_config, probe_version=probe_version
+        )
+        candidate_probe = (
+            _static_candidate_v2
+            if probe_version == STATIC_CANDIDATE_PROBE_V2_VERSION
+            else _static_candidate
+        )
         market = RollingMarketState(
             max_bars_per_series=max_bars_per_series,
             decision_delay_minutes=profile.decision_delay_minutes,
@@ -89,7 +110,7 @@ class StaticCandidateDecisionSelector:
                 if not update.decision_due:
                     continue
                 counters["decision_bars_observed"] += 1
-                candidate = _static_candidate(snapshot, market.to_dataset(), probe_config)
+                candidate = candidate_probe(snapshot, market.to_dataset(), probe_config)
                 if candidate is None:
                     continue
                 symbol, side, evidence, edge_depth = candidate
@@ -111,6 +132,7 @@ class StaticCandidateDecisionSelector:
             sample_count=sample_count,
             probe_config=probe_config,
             source_scan=counters,
+            probe_version=probe_version,
         )
         return selector
 
@@ -124,13 +146,16 @@ class StaticCandidateDecisionSelector:
         sample_count: int,
         probe_config: StaticRangeStrategyConfig | None = None,
         source_scan: dict[str, int] | Counter[str] | None = None,
+        probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
     ) -> "StaticCandidateDecisionSelector":
         start_at = datetime.fromisoformat(start)
         end_at = datetime.fromisoformat(end)
         if sample_count < 1 or end_at <= start_at:
             raise ValueError("candidate sampling requires a positive window and sample count")
         step = (end_at - start_at) / sample_count
-        selected: list[tuple[float, StaticCandidateSample] | None] = [None] * sample_count
+        selected: list[
+            tuple[tuple[float | int | str, ...], StaticCandidateSample] | None
+        ] = [None] * sample_count
         for candidate in candidates:
             if candidate.market_time < start_at or candidate.market_time >= end_at:
                 continue
@@ -139,29 +164,21 @@ class StaticCandidateDecisionSelector:
                 sample_count - 1,
             )
             midpoint = start_at + step * index + step / 2
-            ranked = (
-                abs((candidate.market_time - midpoint).total_seconds()),
-                candidate.request_id,
-                candidate.symbol,
-                candidate.side,
+            ranked = _candidate_rank(
+                candidate,
+                midpoint=midpoint,
+                probe_version=probe_version,
             )
             existing = selected[index]
-            if existing is None or ranked < (
-                existing[0],
-                existing[1].request_id,
-                existing[1].symbol,
-                existing[1].side,
-            ):
-                selected[index] = (
-                    ranked[0],
-                    replace(candidate, stratum=index),
-                )
+            if existing is None or ranked < existing[0]:
+                selected[index] = (ranked, replace(candidate, stratum=index))
         samples = tuple(item[1] for item in selected if item is not None)
         return cls(
             samples,
             requested_decisions=sample_count,
             probe_config=probe_config or StaticRangeStrategyConfig(),
             source_scan={str(key): int(value) for key, value in (source_scan or {}).items()},
+            probe_version=probe_version,
         )
 
     def __call__(self, market_time: datetime) -> bool:
@@ -171,30 +188,27 @@ class StaticCandidateDecisionSelector:
         return True
 
     def report(self) -> dict[str, object]:
+        v2 = self.probe_version == STATIC_CANDIDATE_PROBE_V2_VERSION
         return {
-            "mode": "static_candidate_stratified_development",
-            "probe_version": STATIC_CANDIDATE_PROBE_VERSION,
+            "mode": (
+                "static_candidate_v2_stratified_development"
+                if v2
+                else "static_candidate_stratified_development"
+            ),
+            "probe_version": self.probe_version,
             "probe_scope": "market_only_no_account_or_orders",
-            "selection": "closest_candidate_to_each_development_stratum_midpoint",
+            "selection": (
+                "strongest_candidate_per_stratum_then_midpoint_tiebreak"
+                if v2
+                else "closest_candidate_to_each_development_stratum_midpoint"
+            ),
             "selection_lookahead": "development_stratum_only; research_only",
             "requested_decisions": self.requested_decisions,
             "selected_decisions": len(self.samples),
             "empty_strata": self.requested_decisions - len(self.samples),
             "matched_decisions": len(self._matched_times),
             "source_scan": dict(self.source_scan),
-            "probe_parameters": {
-                "range_lookback": self.probe_config.range_lookback,
-                "range_edge_fraction": self.probe_config.range_edge_fraction,
-                "wick_body_ratio": self.probe_config.wick_body_ratio,
-                "atr_period": 14,
-                "stop_atr_buffer": self.probe_config.stop_atr_buffer,
-                "minimum_reward_risk": self.probe_config.minimum_reward_risk,
-                "evidence_sources": [
-                    "15m_rejection_or_engulfing",
-                    "captured_institution_netflow",
-                    "captured_open_interest_change",
-                ],
-            },
+            "probe_parameters": _probe_parameters(self.probe_config, v2=v2),
             "selected": [
                 {
                     "stratum": sample.stratum,
@@ -210,16 +224,98 @@ class StaticCandidateDecisionSelector:
         }
 
 
+def _candidate_rank(
+    candidate: StaticCandidateSample,
+    *,
+    midpoint: datetime,
+    probe_version: str,
+) -> tuple[float | int | str, ...]:
+    distance = abs((candidate.market_time - midpoint).total_seconds())
+    stable = (
+        distance,
+        candidate.request_id,
+        candidate.symbol,
+        candidate.side,
+    )
+    if probe_version != STATIC_CANDIDATE_PROBE_V2_VERSION:
+        return stable
+    aligned_three = bool(
+        candidate.evidence and candidate.evidence[0] == "aligned_edge_3of3"
+    )
+    confirmation_count = max(len(candidate.evidence) - 2, 0)
+    return (
+        -confirmation_count,
+        -int(aligned_three),
+        -candidate.edge_depth,
+        *stable,
+    )
+
+
 def static_candidate_probe_config(
     frozen: StaticRangeStrategyConfig,
+    *,
+    probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
 ) -> StaticRangeStrategyConfig:
     """Relax only the range-edge and candle filters used by the cheap probe."""
 
+    if probe_version not in STATIC_CANDIDATE_PROBE_VERSIONS:
+        raise ValueError(f"unsupported Static candidate probe: {probe_version}")
+    if probe_version == STATIC_CANDIDATE_PROBE_V2_VERSION:
+        return replace(
+            frozen,
+            range_edge_fraction=max(frozen.range_edge_fraction, 0.25),
+            rsi_low=max(frozen.rsi_low, 35.0),
+            rsi_high=min(frozen.rsi_high, 65.0),
+            wick_body_ratio=min(frozen.wick_body_ratio, 2.0),
+            minimum_confirmations=max(frozen.minimum_confirmations, 2),
+            require_atr_contraction=False,
+        )
     return replace(
         frozen,
         range_edge_fraction=max(frozen.range_edge_fraction, 0.25),
         wick_body_ratio=min(frozen.wick_body_ratio, 2.0),
     )
+
+
+def _probe_parameters(
+    config: StaticRangeStrategyConfig, *, v2: bool
+) -> dict[str, object]:
+    common: dict[str, object] = {
+        "range_lookback": config.range_lookback,
+        "range_edge_fraction": config.range_edge_fraction,
+        "wick_body_ratio": config.wick_body_ratio,
+        "atr_period": 14,
+        "stop_atr_buffer": config.stop_atr_buffer,
+        "minimum_reward_risk": config.minimum_reward_risk,
+        "evidence_sources": [
+            "15m_rejection_or_engulfing",
+            "captured_institution_netflow",
+            "captured_open_interest_change",
+        ],
+    }
+    if not v2:
+        return common
+    common.update(
+        {
+            "range_edge_lookbacks_hours": [12, 24, 48],
+            "required_aligned_edge_votes": 2,
+            "maximum_ema_gap_pct": config.maximum_ema_gap_pct,
+            "maximum_ema_slope_pct": config.maximum_ema_slope_pct,
+            "ema_regime_timeframes": ["1h", "4h"],
+            "rsi_low": config.rsi_low,
+            "rsi_high": config.rsi_high,
+            "minimum_confirmations": config.minimum_confirmations,
+            "require_atr_contraction": config.require_atr_contraction,
+            "evidence_sources": [
+                "15m_rejection_or_engulfing",
+                "15m_rsi_turn",
+                "15m_macd_improvement",
+                "captured_institution_netflow",
+                "captured_open_interest_change",
+            ],
+        }
+    )
+    return common
 
 
 def _static_candidate(
@@ -268,6 +364,215 @@ def _static_candidate(
         return None
     _evidence_count, edge_depth, symbol, side, evidence = max(candidates)
     return symbol, side, evidence, edge_depth
+
+
+def _static_candidate_v2(
+    snapshot: VergexSnapshot,
+    dataset: MarketDataset,
+    config: StaticRangeStrategyConfig,
+) -> tuple[str, str, tuple[str, ...], float] | None:
+    """Find prompt-aligned range reversals without consulting account or orders."""
+
+    candidates: list[tuple[int, float, str, str, tuple[str, ...]]] = []
+    for symbol in sorted(snapshot.symbols):
+        if symbol not in STATIC_AUTHORIZED_SYMBOLS or symbol in snapshot.excluded_symbols:
+            continue
+        source = snapshot.symbols[symbol]
+        price = source.current_price
+        fifteen = dataset.series(symbol, "15m")
+        hourly = dataset.series(symbol, "1h")
+        four_hour = dataset.series(symbol, "4h")
+        if (
+            price is None
+            or len(fifteen) < 50
+            or len(hourly) < 50
+            or len(four_hour) < 50
+        ):
+            continue
+        edge = _multi_window_edge(hourly, price, config.range_edge_fraction)
+        if edge is None:
+            continue
+        side, edge_depth, aligned_windows = edge
+
+        fast_features = build_features(fifteen)
+        hourly_features = build_features(hourly)
+        four_hour_features = build_features(four_hour)
+        fast = fast_features[-1]
+        previous = fast_features[-2]
+        medium = hourly_features[-1]
+        slow = four_hour_features[-1]
+        if not _v2_range_regime(price, medium, slow, config):
+            continue
+        confirmations = _v2_confirmations(
+            source.metadata, previous, fast, side, config
+        )
+        if len(confirmations) < config.minimum_confirmations:
+            continue
+
+        recent_hourly = hourly[-config.range_lookback :]
+        range_low = min(candle.low for candle in recent_hourly)
+        range_high = max(candle.high for candle in recent_hourly)
+        if not _approximate_range_rr(
+            fifteen,
+            price=price,
+            range_low=range_low,
+            range_high=range_high,
+            side=side,
+            config=config,
+        ):
+            continue
+        evidence = (
+            f"aligned_edge_{aligned_windows}of3",
+            "ema_range_regime_1h_4h",
+            *confirmations,
+        )
+        candidates.append(
+            (len(confirmations), edge_depth, symbol, side, evidence)
+        )
+    if not candidates:
+        return None
+    _confirmation_count, edge_depth, symbol, side, evidence = max(candidates)
+    return symbol, side, evidence, edge_depth
+
+
+def _multi_window_edge(
+    hourly: tuple[Candle, ...],
+    price: float,
+    edge_fraction: float,
+) -> tuple[str, float, int] | None:
+    if len(hourly) < 48 or not 0 < edge_fraction < 0.5:
+        return None
+    long_depths: list[float] = []
+    short_depths: list[float] = []
+    for lookback in (12, 24, 48):
+        recent = hourly[-lookback:]
+        low = min(candle.low for candle in recent)
+        high = max(candle.high for candle in recent)
+        width = high - low
+        if width <= 0 or not low <= price <= high:
+            return None
+        position = (price - low) / width
+        if position <= edge_fraction:
+            long_depths.append(edge_fraction - position)
+        elif position >= 1.0 - edge_fraction:
+            short_depths.append(position - (1.0 - edge_fraction))
+    if len(long_depths) >= 2 and not short_depths:
+        return "long", sum(long_depths) / len(long_depths), len(long_depths)
+    if len(short_depths) >= 2 and not long_depths:
+        return "short", sum(short_depths) / len(short_depths), len(short_depths)
+    return None
+
+
+def _v2_range_regime(
+    price: float,
+    hourly: BarFeatures,
+    four_hour: BarFeatures,
+    config: StaticRangeStrategyConfig,
+) -> bool:
+    if price <= 0:
+        return False
+    for features in (hourly, four_hour):
+        if (
+            features.ema20 is None
+            or features.ema20_previous is None
+            or features.ema50 is None
+            or features.ema20_previous == 0
+        ):
+            return False
+        gap_pct = abs(features.ema20 - features.ema50) / price * 100
+        slope_pct = abs(features.ema20 / features.ema20_previous - 1.0) * 100
+        if (
+            gap_pct > config.maximum_ema_gap_pct
+            or slope_pct > config.maximum_ema_slope_pct
+        ):
+            return False
+    return True
+
+
+def _v2_confirmations(
+    metadata: dict[str, object],
+    previous: BarFeatures,
+    current: BarFeatures,
+    side: str,
+    config: StaticRangeStrategyConfig,
+) -> tuple[str, ...]:
+    candle = current.candle
+    prior = previous.candle
+    body = max(abs(candle.close - candle.open), candle.close * 1e-9)
+    evidence: list[str] = []
+    if side == "long":
+        bullish_engulf = (
+            prior.close < prior.open
+            and candle.close > candle.open
+            and candle.open <= prior.close
+            and candle.close >= prior.open
+        )
+        if (
+            (min(candle.open, candle.close) - candle.low) / body
+            >= config.wick_body_ratio
+            or bullish_engulf
+        ):
+            evidence.append("candle_reversal")
+        if (
+            previous.rsi14 is not None
+            and current.rsi14 is not None
+            and min(previous.rsi14, current.rsi14) <= config.rsi_low
+            and current.rsi14 > previous.rsi14
+        ):
+            evidence.append("rsi_turn")
+        if (
+            previous.macd is not None
+            and current.macd is not None
+            and previous.macd < 0
+            and current.macd > previous.macd
+        ):
+            evidence.append("macd_improving")
+        flows = metadata.get("institution_netflow")
+        if isinstance(flows, dict) and any(
+            isinstance(value, (int, float)) and value > 0
+            for value in flows.values()
+        ):
+            evidence.append("positive_netflow")
+    elif side == "short":
+        bearish_engulf = (
+            prior.close > prior.open
+            and candle.close < candle.open
+            and candle.open >= prior.close
+            and candle.close <= prior.open
+        )
+        if (
+            (candle.high - max(candle.open, candle.close)) / body
+            >= config.wick_body_ratio
+            or bearish_engulf
+        ):
+            evidence.append("candle_reversal")
+        if (
+            previous.rsi14 is not None
+            and current.rsi14 is not None
+            and max(previous.rsi14, current.rsi14) >= config.rsi_high
+            and current.rsi14 < previous.rsi14
+        ):
+            evidence.append("rsi_turn")
+        if (
+            previous.macd is not None
+            and current.macd is not None
+            and previous.macd > 0
+            and current.macd < previous.macd
+        ):
+            evidence.append("macd_weakening")
+        oi_changes = metadata.get("open_interest_changes_pct")
+        if (
+            isinstance(oi_changes, dict)
+            and any(
+                isinstance(value, (int, float)) and value > 0
+                for value in oi_changes.values()
+            )
+            and candle.close <= prior.close
+        ):
+            evidence.append("rising_oi_price_stall")
+    else:
+        raise ValueError(f"unsupported candidate side: {side}")
+    return tuple(evidence)
 
 
 def _cheap_reversal_evidence(

@@ -157,3 +157,40 @@ frozen OOS，也不把代码策略交易结果注入 LLM。
 因此停止 Static 全量 LLM 扩大调用，不读取 frozen OOS，也不启动 Static 持续模拟盘。
 下一轮若继续研究，应先离线归类 49 个 `watch` 的拒绝原因并冻结更窄的候选定义，
 然后重新从 10 至 50 次开发区验证开始；不得依据当前 OOS 调整阈值。
+
+### 2026-08-26 Static watch 分类与候选探针 v2
+
+使用 `scripts/analyze_vergex_watch_reasons.py` 对上一轮 50 条本地 cache 响应做了
+确定性离线分类，没有新增 LLM 调用，也没有读取 OOS。分析严格校验报告候选、决策
+样本和 cache 顺序及动作一一对应，只在候选 symbol 的 reasoning 段落中匹配原因，
+输出不保存模型原始 reasoning。
+
+- 源报告 SHA256：`110000b18eb28084a30338b5c9fbf3ffabc1fe1db0128aa3f2c70b00d9379d7b`。
+- 分类报告：`reports/vergex/static-llm-candidates-50-watch-reasons.json`，SHA256
+  `60dd66d20d3ab0aee0544bb441bb61752cb4bd255e8239d95a0c8b4bbe935781`。
+- 49 条 `watch` 的互斥主因：区间边缘不匹配 17，确认不足 14，趋势或 EMA
+  状态不符 13，reasoning 缺失 3，仅 ATR 扩张 1，未归类 1。
+- 多标签计数为确认不足 30、趋势或 EMA 状态不符 18、区间边缘不匹配 17、
+  ATR 扩张 8。候选 symbol 与模型实际评估 symbol 一致 31/50（62%）。
+
+据此冻结独立的 `static-range-candidate-probe-v2`，仅通过新命令
+`--research-static-candidates-v2` 启用；原 v1 命令、报告模式和默认常量保持不变。
+v2 要求当前价同时位于 12/24/48 根 1h 已完成区间内，至少两个窗口位于同一侧
+25% 边缘且没有反向边缘票；1h 和 4h EMA20/50 gap 及 EMA20 slope 均满足冻结
+盘整阈值；15m K 线、RSI turn、MACD 改善、已捕获的 netflow/OI 中至少两项确认。
+ATR 收缩不作硬过滤，因为 Static prompt 只表述为偏好；近似 RR 仍使用冻结的 36h
+区间、止损 buffer 和最低 RR。所有序列继续限制为 512 根，数据库按只读 keyset
+批次扫描。每个开发时间分层选择确认数最多、3/3 边缘一致优先、边缘更深的候选，
+分层中点只用于平局；候选探针不读取账户或订单。
+
+零调用预检扫描 15,817 条请求、4,641 个决策 bar，找到 77 个候选 bar；10 个
+时间分层覆盖 7 个，空 3 个，范围从 2026-05-28 到 2026-07-21，包含 BNB、ETH、
+SOL 及多空两侧。7 个选中 request ID 与上一轮 50 个样本不重合，上一轮唯一开仓
+也未被 v2 选中，因此下一批是新的开发期诊断而非复现旧答案。最终预检报告为
+`reports/vergex/static-llm-candidates-v2-quality-10-preflight.json`，SHA256
+`a7fd825bfb0cec258e6c91180fad628045c7a8deed4f3f7de2954752e29c46af`；模型身份、
+数据库指纹和 prompt 数据 gate 均通过，provider 调用预算及实际调用均为 0。
+
+下一步固定运行这 7 个真实请求，不通过放宽规则或改变窗口来凑满 10 条。只有响应
+有效率达到 100%、`finish_reason=stop`、prompt 低于 10,000 tokens 且产生新的合理
+开仓，才进入 30-50 次开发区扩大验证；否则停止 Static v2，不读取 frozen OOS。

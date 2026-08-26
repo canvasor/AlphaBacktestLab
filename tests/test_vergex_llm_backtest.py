@@ -5,13 +5,19 @@ import io
 import unittest
 from datetime import UTC, datetime, timedelta
 
+from alpha_backtest_lab.market import Candle
+from alpha_backtest_lab.nofx.indicators import BarFeatures
 from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
 )
 from alpha_backtest_lab.vergex.sampling import (
+    STATIC_CANDIDATE_PROBE_V2_VERSION,
     StaticCandidateDecisionSelector,
     StaticCandidateSample,
+    _multi_window_edge,
+    _v2_confirmations,
+    _v2_range_regime,
     static_candidate_probe_config,
 )
 from scripts.run_vergex_llm_backtest import (
@@ -136,9 +142,21 @@ class VergexLlmBacktestTest(unittest.TestCase):
                 "--research-static-candidates",
             ]
         )
+        v2_non_static = build_parser().parse_args(
+            [
+                "--agent",
+                "highoi",
+                "--walkforward-report",
+                "highoi.json",
+                "--research-development-only",
+                "--research-static-candidates-v2",
+            ]
+        )
 
         with self.assertRaisesRegex(SystemExit, "agent static"):
             _validate_args(non_static)
+        with self.assertRaisesRegex(SystemExit, "agent static"):
+            _validate_args(v2_non_static)
         with self.assertRaisesRegex(SystemExit, "development-only"):
             _validate_args(without_development)
         with contextlib.redirect_stderr(io.StringIO()):
@@ -151,6 +169,17 @@ class VergexLlmBacktestTest(unittest.TestCase):
                         "static.json",
                         "--research-stratified",
                         "--research-static-candidates",
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                build_parser().parse_args(
+                    [
+                        "--agent",
+                        "static",
+                        "--walkforward-report",
+                        "static.json",
+                        "--research-static-candidates",
+                        "--research-static-candidates-v2",
                     ]
                 )
 
@@ -174,6 +203,15 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertTrue(probe.require_atr_contraction)
         self.assertEqual(2, frozen.minimum_confirmations)
         self.assertTrue(frozen.require_atr_contraction)
+
+        v2 = static_candidate_probe_config(
+            frozen, probe_version=STATIC_CANDIDATE_PROBE_V2_VERSION
+        )
+        self.assertEqual(0.25, v2.range_edge_fraction)
+        self.assertEqual(35, v2.rsi_low)
+        self.assertEqual(65, v2.rsi_high)
+        self.assertEqual(2, v2.minimum_confirmations)
+        self.assertFalse(v2.require_atr_contraction)
 
     def test_static_candidate_selector_is_bounded_and_uses_stratum_midpoints(self):
         start = datetime(2026, 5, 1, tzinfo=UTC)
@@ -203,6 +241,157 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertIn(
             "captured_institution_netflow",
             report["probe_parameters"]["evidence_sources"],
+        )
+
+        v2_selector = StaticCandidateDecisionSelector.from_candidates(
+            candidates,
+            start=start.isoformat(),
+            end=(start + timedelta(minutes=20)).isoformat(),
+            sample_count=2,
+            probe_version=STATIC_CANDIDATE_PROBE_V2_VERSION,
+        )
+        v2_report = v2_selector.report()
+        self.assertEqual(
+            "static_candidate_v2_stratified_development", v2_report["mode"]
+        )
+        self.assertEqual(
+            [12, 24, 48],
+            v2_report["probe_parameters"]["range_edge_lookbacks_hours"],
+        )
+
+        weak_midpoint = StaticCandidateSample(
+            -1,
+            5,
+            start + timedelta(minutes=5),
+            "ETHUSDT",
+            "long",
+            ("aligned_edge_2of3", "ema_range_regime_1h_4h", "rsi_turn", "macd_improving"),
+            0.05,
+        )
+        strong_edge = StaticCandidateSample(
+            -1,
+            6,
+            start + timedelta(minutes=1),
+            "SOLUSDT",
+            "long",
+            (
+                "aligned_edge_3of3",
+                "ema_range_regime_1h_4h",
+                "candle_reversal",
+                "rsi_turn",
+                "macd_improving",
+            ),
+            0.1,
+        )
+        quality_selector = StaticCandidateDecisionSelector.from_candidates(
+            (weak_midpoint, strong_edge),
+            start=start.isoformat(),
+            end=(start + timedelta(minutes=10)).isoformat(),
+            sample_count=1,
+            probe_version=STATIC_CANDIDATE_PROBE_V2_VERSION,
+        )
+        self.assertEqual([6], [sample.request_id for sample in quality_selector.samples])
+        self.assertEqual(
+            "strongest_candidate_per_stratum_then_midpoint_tiebreak",
+            quality_selector.report()["selection"],
+        )
+
+    def test_static_candidate_v2_requires_aligned_edges_without_range_break(self):
+        start = datetime(2026, 5, 1, tzinfo=UTC)
+        hourly = tuple(
+            Candle(
+                symbol="SOLUSDT",
+                timeframe="1h",
+                timestamp=start + timedelta(hours=index),
+                open=50,
+                high=100,
+                low=0,
+                close=50,
+                volume=1,
+                observed_at=start + timedelta(hours=index + 1),
+                source_request_id=index,
+            )
+            for index in range(48)
+        )
+
+        long_edge = _multi_window_edge(hourly, 10, 0.25)
+        short_edge = _multi_window_edge(hourly, 90, 0.25)
+        self.assertIsNotNone(long_edge)
+        self.assertIsNotNone(short_edge)
+        self.assertEqual(("long", 3), (long_edge[0], long_edge[2]))
+        self.assertEqual(("short", 3), (short_edge[0], short_edge[2]))
+        self.assertAlmostEqual(0.15, long_edge[1])
+        self.assertAlmostEqual(0.15, short_edge[1])
+        self.assertIsNone(_multi_window_edge(hourly, 101, 0.25))
+        self.assertIsNone(_multi_window_edge(hourly, 50, 0.25))
+
+    def test_static_candidate_v2_checks_both_ema_regimes_and_confirmations(self):
+        start = datetime(2026, 5, 1, tzinfo=UTC)
+
+        def features(
+            *,
+            open_: float = 100,
+            high: float = 101,
+            low: float = 99,
+            close: float = 100,
+            ema20: float = 100,
+            ema20_previous: float = 99.95,
+            ema50: float = 100.2,
+            macd: float = -0.5,
+            rsi: float = 30,
+        ) -> BarFeatures:
+            candle = Candle(
+                symbol="SOLUSDT",
+                timeframe="15m",
+                timestamp=start,
+                open=open_,
+                high=high,
+                low=low,
+                close=close,
+                volume=1,
+                observed_at=start + timedelta(minutes=15),
+                source_request_id=1,
+            )
+            return BarFeatures(
+                candle=candle,
+                ema20=ema20,
+                ema20_previous=ema20_previous,
+                ema50=ema50,
+                macd=macd,
+                rsi14=rsi,
+                atr14=1,
+                volume_sma20=1,
+            )
+
+        config = StaticRangeStrategyConfig(
+            maximum_ema_gap_pct=0.5,
+            maximum_ema_slope_pct=0.12,
+            rsi_low=35,
+            wick_body_ratio=2,
+        )
+        self.assertTrue(_v2_range_regime(100, features(), features(), config))
+        self.assertFalse(
+            _v2_range_regime(100, features(ema50=101), features(), config)
+        )
+        previous = features(open_=101, close=100, macd=-1, rsi=30)
+        current = features(
+            open_=100,
+            high=101,
+            low=96,
+            close=101,
+            macd=-0.5,
+            rsi=32,
+        )
+        confirmations = _v2_confirmations(
+            {"institution_netflow": {"1h": 10}},
+            previous,
+            current,
+            "long",
+            config,
+        )
+        self.assertEqual(
+            ("candle_reversal", "rsi_turn", "macd_improving", "positive_netflow"),
+            confirmations,
         )
 
     def test_time_stratified_selector_uses_midpoints_without_future_selection(self):
