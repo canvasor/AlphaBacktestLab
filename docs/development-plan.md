@@ -217,3 +217,31 @@ cache 的 SHA256 为 `f76946395121382740670009f221dee5c2b38e9edef38f3635ba82a5e1
 若以后重开该研究方向，应把“市场时点筛选”和“多标的 LLM 实际关注对象”作为两个
 独立问题：先冻结显式候选聚焦的新版 prompt/策略版本并重新做零调用预检，不能在
 当前 v2 上继续放宽市场阈值或把已有开发响应当作独立收益证据。
+
+### 2026-08-27 Static 候选聚焦 LLM v3 设计
+
+Static v2 的市场探针已经把 4,641 个决策 bar 收窄到 77 个，但 7 次新调用中仅
+1 次模型实际 `watch` 的 symbol 与探针候选一致。为单独验证“模型没有聚焦候选”
+这一失败机制，新增 `vergex-llm-strategy-v3`；它不改变候选探针、代码策略、账户、
+撮合、成本或风险管理，也不复用已有 v1/v2 cache key。
+
+- v3 仅允许 `static`、`--research-development-only` 和
+  `--research-static-candidates-v2` 同时启用；不能用于 frozen OOS、其他代理、staged
+  扩大脚本或持续模拟盘。
+- selector 只在当前 market time 已实际命中后暴露不可变 focus。policy 再校验
+  request ID、market time、授权 symbol、side、有限 edge depth 和精确来源版本
+  `static-range-candidate-probe-v2`；任一不一致都在 provider 调用前失败关闭。
+- 用户 JSON 增加 `vergex-static-focus-v1` 结构化 `research_focus`。其中 symbol、
+  side、evidence 和 edge depth 都来自当前及历史已完成行情，只是待 LLM 独立验证的
+  假设，不是强制开仓信号。
+- prompt 的 `symbols` 只保留 focus symbol，以及管理已有持仓/挂单所必需的 symbol。
+  flat 时 `watch/open` 工具 schema 仅枚举 focus symbol，并且只提供探针 side 对应的
+  开仓工具；条件不满足必须 watch focus，不能反向开仓或改看其他标的。
+- 新 system prompt 要求完整复核 12/24/48h range、1h/4h EMA 盘整、区间 25% 边缘
+  和至少两项反转确认。ATR 收缩仍为偏好而非硬条件，仓位、止损和目标继续由确定性
+  Static range 风控覆盖。
+
+验证 gate 固定为：先用原 10 分层零调用预检确认仍选中同一组 7 个开发样本；随后
+最多运行 7 次新 provider 调用。只有 7/7 响应有效、7/7 `finish_reason=stop`、focus
+symbol 对齐 100%、最大估算 prompt 少于 10,000 tokens 且至少产生 1 次合理开仓，
+才允许进入 30-50 次开发区扩大验证。没有开仓则停止 v3，不读取 frozen OOS。

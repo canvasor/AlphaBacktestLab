@@ -9,7 +9,7 @@ from alpha_backtest_lab.capture import CapturedRequest
 from alpha_backtest_lab.market import Candle, MarketDataset, RollingMarketState
 from alpha_backtest_lab.nofx.indicators import BarFeatures, build_features
 
-from .models import AgentProfile, VergexSnapshot
+from .models import AgentProfile, VergexDecisionFocus, VergexSnapshot
 from .parser import VergexPromptError, parse_vergex_prompt
 from .profiles import STATIC_AUTHORIZED_SYMBOLS
 from .strategy import StaticRangeStrategyConfig
@@ -55,6 +55,9 @@ class StaticCandidateDecisionSelector:
         self.source_scan = source_scan
         self.probe_version = probe_version
         self._selected_times = {sample.market_time for sample in samples}
+        self._samples_by_time = {sample.market_time: sample for sample in samples}
+        if len(self._samples_by_time) != len(samples):
+            raise ValueError("Static candidate samples must have unique market times")
         self._matched_times: set[datetime] = set()
 
     @classmethod
@@ -186,6 +189,22 @@ class StaticCandidateDecisionSelector:
             return False
         self._matched_times.add(market_time)
         return True
+
+    def focus_at(self, market_time: datetime) -> VergexDecisionFocus | None:
+        if market_time not in self._matched_times:
+            return None
+        sample = self._samples_by_time.get(market_time)
+        if sample is None:
+            return None
+        return VergexDecisionFocus(
+            request_id=sample.request_id,
+            market_time=sample.market_time,
+            symbol=sample.symbol,
+            side=sample.side,
+            evidence=sample.evidence,
+            edge_depth=sample.edge_depth,
+            source_version=self.probe_version,
+        )
 
     def report(self) -> dict[str, object]:
         v2 = self.probe_version == STATIC_CANDIDATE_PROBE_V2_VERSION

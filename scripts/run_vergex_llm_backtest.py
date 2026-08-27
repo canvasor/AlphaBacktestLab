@@ -39,6 +39,7 @@ from alpha_backtest_lab.vergex.gates import (
 )
 from alpha_backtest_lab.vergex.llm import (
     VERGEX_LLM_STRATEGY_V1,
+    VERGEX_LLM_STRATEGY_V3,
     VERGEX_LLM_STRATEGY_VERSIONS,
     VergexLlmConfig,
     VergexLlmPolicy,
@@ -293,6 +294,12 @@ def main() -> int:
         max_estimated_prompt_tokens=args.max_estimated_prompt_tokens,
         compact_prompt_config=CompactPromptConfig(
             recent_decision_bars=args.recent_decision_bars
+        ),
+        focus_resolver=(
+            decision_selector.focus_at
+            if args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3
+            and isinstance(decision_selector, StaticCandidateDecisionSelector)
+            else None
         ),
     )
     policies = {"llm": llm_policy}
@@ -616,6 +623,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         )
     if candidate_sampling and args.agent != "static":
         raise SystemExit("Static candidate sampling requires --agent static")
+    if args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3 and not (
+        args.agent == "static"
+        and args.research_development_only
+        and args.research_static_candidates_v2
+    ):
+        raise SystemExit(
+            f"{VERGEX_LLM_STRATEGY_V3} requires development-only Static candidate v2 sampling"
+        )
 
 
 def _enforce_cache_limit(path: Path, maximum_mib: float) -> None:

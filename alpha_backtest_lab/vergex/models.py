@@ -47,6 +47,17 @@ class VergexSnapshot:
 
 
 @dataclass(frozen=True)
+class VergexDecisionFocus:
+    request_id: int
+    market_time: datetime
+    symbol: str
+    side: str
+    evidence: tuple[str, ...]
+    edge_depth: float
+    source_version: str
+
+
+@dataclass(frozen=True)
 class AgentProfile:
     agent_name: str
     decision_timeframe: str

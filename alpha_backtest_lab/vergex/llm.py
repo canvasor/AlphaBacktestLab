@@ -5,7 +5,8 @@ import json
 import math
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any
+from datetime import datetime
+from typing import Any, Callable
 
 import requests
 
@@ -30,16 +31,20 @@ from .compact_prompt import (
     CompactPromptConfig,
     VergexCompactPromptBuilder,
 )
-from .models import AgentProfile, VergexSnapshot
+from .models import AgentProfile, VergexDecisionFocus, VergexSnapshot
 from .profiles import STATIC_AUTHORIZED_SYMBOLS
 
 
 VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v3"
 VERGEX_LLM_STRATEGY_V1 = "vergex-llm-strategy-v1"
 VERGEX_LLM_STRATEGY_V2 = "vergex-llm-strategy-v2"
+VERGEX_LLM_STRATEGY_V3 = "vergex-llm-strategy-v3"
+STATIC_FOCUS_PAYLOAD_VERSION = "vergex-static-focus-v1"
+STATIC_FOCUS_REQUIRED_SOURCE_VERSION = "static-range-candidate-probe-v2"
 VERGEX_LLM_STRATEGY_VERSIONS = (
     VERGEX_LLM_STRATEGY_V1,
     VERGEX_LLM_STRATEGY_V2,
+    VERGEX_LLM_STRATEGY_V3,
 )
 
 
@@ -74,6 +79,7 @@ class VergexLlmPolicy:
         max_estimated_prompt_tokens: int = 10_000,
         compact_prompt_config: CompactPromptConfig | None = None,
         halt_on_provider_budget_exhausted: bool = False,
+        focus_resolver: Callable[[datetime], VergexDecisionFocus | None] | None = None,
     ) -> None:
         if max_provider_calls < 0:
             raise ValueError("max_provider_calls cannot be negative")
@@ -82,6 +88,14 @@ class VergexLlmPolicy:
         self.profile = profile
         self.provider = provider
         self.config_value = config or VergexLlmConfig()
+        focused = self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V3
+        if focused and (profile.agent_name != "static" or focus_resolver is None):
+            raise ValueError(
+                f"{VERGEX_LLM_STRATEGY_V3} requires Static candidate focus"
+            )
+        if not focused and focus_resolver is not None:
+            raise ValueError("candidate focus is only valid for Vergex LLM strategy v3")
+        self.focus_resolver = focus_resolver
         self.max_provider_calls = max_provider_calls
         self.max_estimated_prompt_tokens = max_estimated_prompt_tokens
         self.halt_on_provider_budget_exhausted = halt_on_provider_budget_exhausted
@@ -106,9 +120,13 @@ class VergexLlmPolicy:
     ) -> tuple[VergexAction, ...]:
         self._counters["decision_requests"] += 1
         try:
+            focus = self._decision_focus(snapshot)
             payload = self.prompt_builder.payload(
                 snapshot, account, market, self.profile
             )
+            if focus is not None:
+                payload = _focused_payload(payload, account, focus)
+                self._counters["focused_decisions"] += 1
             if (
                 self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V2
                 and not account.positions
@@ -122,15 +140,19 @@ class VergexLlmPolicy:
                 self.profile, self.config_value.strategy_version
             )
             user_prompt = self.prompt_builder.render_payload(payload)
-            candidate_symbols = set(snapshot.symbols) - set(snapshot.excluded_symbols)
-            if self.profile.agent_name == "static":
-                candidate_symbols &= STATIC_AUTHORIZED_SYMBOLS
+            if focus is not None:
+                candidate_symbols = {focus.symbol}
+            else:
+                candidate_symbols = set(snapshot.symbols) - set(snapshot.excluded_symbols)
+                if self.profile.agent_name == "static":
+                    candidate_symbols &= STATIC_AUTHORIZED_SYMBOLS
             position_symbols = {position.symbol for position in account.positions}
             tools = action_tools(
                 self.profile,
                 candidate_symbols=candidate_symbols,
                 position_symbols=position_symbols,
                 allow_open=not account.positions and not account.pending_orders,
+                open_side=focus.side if focus is not None else None,
             )
             estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
             self._counters["estimated_prompt_tokens_total"] += estimated
@@ -212,13 +234,20 @@ class VergexLlmPolicy:
             for action in managed:
                 self._actions[action.name] += 1
             if len(self._samples) < 100:
-                self._samples.append(
-                    {
-                        "request_id": snapshot.request_id,
-                        "market_time": snapshot.market_time.isoformat(),
-                        "actions": [action.name for action in managed],
-                    }
-                )
+                sample: dict[str, object] = {
+                    "request_id": snapshot.request_id,
+                    "market_time": snapshot.market_time.isoformat(),
+                    "actions": [action.name for action in managed],
+                }
+                if focus is not None:
+                    sample.update(
+                        {
+                            "focus_symbol": focus.symbol,
+                            "focus_side": focus.side,
+                            "action_symbols": [action.symbol for action in managed],
+                        }
+                    )
+                self._samples.append(sample)
             return tuple(managed)
         except LlmProviderCallBudgetExceeded as exc:
             self._counters["provider_budget_exhausted"] += 1
@@ -261,12 +290,44 @@ class VergexLlmPolicy:
             )
         return result
 
+    def _decision_focus(
+        self, snapshot: VergexSnapshot
+    ) -> VergexDecisionFocus | None:
+        if self.focus_resolver is None:
+            return None
+        focus = self.focus_resolver(snapshot.market_time)
+        if focus is None:
+            raise LlmDecisionError("Static v3 candidate focus is missing")
+        if (
+            focus.request_id != snapshot.request_id
+            or focus.market_time != snapshot.market_time
+            or focus.symbol not in snapshot.symbols
+            or focus.symbol in snapshot.excluded_symbols
+            or focus.symbol not in STATIC_AUTHORIZED_SYMBOLS
+            or focus.side not in {"long", "short"}
+            or focus.source_version != STATIC_FOCUS_REQUIRED_SOURCE_VERSION
+            or not math.isfinite(focus.edge_depth)
+            or focus.edge_depth < 0
+        ):
+            raise LlmDecisionError("Static v3 candidate focus does not match current request")
+        return focus
+
     def config(self) -> dict[str, Any]:
         return {
             "prompt_version": COMPACT_PROMPT_VERSION,
             "strategy_version": self.config_value.strategy_version,
             "no_call_warmup": self.config_value.strategy_version
             == VERGEX_LLM_STRATEGY_V2,
+            "research_focus_version": (
+                STATIC_FOCUS_PAYLOAD_VERSION
+                if self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V3
+                else None
+            ),
+            "research_focus_source_version": (
+                STATIC_FOCUS_REQUIRED_SOURCE_VERSION
+                if self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V3
+                else None
+            ),
             "tool_protocol_version": VERGEX_LLM_PROTOCOL_VERSION,
             "atr_stop_multiple": self.config_value.atr_stop_multiple,
             "reward_risk": self.config_value.reward_risk,
@@ -351,12 +412,52 @@ class VergexLlmPolicy:
             )
 
 
+def _focused_payload(
+    payload: dict[str, Any],
+    account: PortfolioSnapshot,
+    focus: VergexDecisionFocus,
+) -> dict[str, Any]:
+    symbols = payload.get("symbols")
+    focused = symbols.get(focus.symbol) if isinstance(symbols, dict) else None
+    if not isinstance(focused, dict) or focused.get("eligible") is not True:
+        raise LlmDecisionError("Static v3 focus symbol is not prompt-eligible")
+    managed_symbols = {position.symbol for position in account.positions}
+    managed_symbols.update(
+        str(order.action.symbol)
+        for order in account.pending_orders
+        if order.action.symbol is not None
+    )
+    included = {focus.symbol, *managed_symbols}
+    filtered: dict[str, Any] = {}
+    for symbol in sorted(included):
+        value = symbols.get(symbol)
+        if not isinstance(value, dict):
+            continue
+        item = dict(value)
+        item["eligible"] = symbol == focus.symbol
+        filtered[symbol] = item
+    return {
+        **payload,
+        "research_focus": {
+            "v": STATIC_FOCUS_PAYLOAD_VERSION,
+            "symbol": focus.symbol,
+            "side": focus.side,
+            "evidence": list(focus.evidence),
+            "edge_depth": focus.edge_depth,
+            "source_version": focus.source_version,
+        },
+        "symbols": filtered,
+    }
+
+
 def compact_system_prompt(
     profile: AgentProfile,
     strategy_version: str = VERGEX_LLM_STRATEGY_V1,
 ) -> str:
     if strategy_version not in VERGEX_LLM_STRATEGY_VERSIONS:
         raise ValueError(f"unsupported Vergex LLM strategy: {strategy_version}")
+    if strategy_version == VERGEX_LLM_STRATEGY_V3:
+        return _v3_system_prompt(profile)
     if strategy_version == VERGEX_LLM_STRATEGY_V2:
         return _v2_system_prompt(profile)
     if profile.agent_name == "ai500":
@@ -460,6 +561,31 @@ def _v2_system_prompt(profile: AgentProfile) -> str:
     )
 
 
+def _v3_system_prompt(profile: AgentProfile) -> str:
+    if profile.agent_name != "static":
+        raise ValueError(
+            f"{VERGEX_LLM_STRATEGY_V3} is not defined for {profile.agent_name}"
+        )
+    return (
+        "You are a Vergex Static counterfactual policy evaluated only in isolated development "
+        "research. The user JSON is authoritative for time, simulated account, positions, orders "
+        "and completed-candle market data. `research_focus` is a deterministic current-and-past "
+        "market hypothesis, not proof of a trade. When the account is flat with no pending order, "
+        "evaluate only `research_focus.symbol` and only its proposed `research_focus.side`. Verify "
+        "the hypothesis independently from that symbol's `range`, `tf`, `recent`, netflow and OI "
+        "data. Do not rank another symbol and do not reverse the proposed side. Open only when the "
+        "full Static range-edge rules pass: stable 12-48 bar 1h ranges without a completed break; "
+        "tangled, flat 1h and 4h EMA20/EMA50; price in the proposed lower or upper 25 percent edge; "
+        "and at least two matching reversal confirmations from 15m candle structure, RSI turn, "
+        "MACD improvement, netflow or OI-price stall. ATR contraction is preferred, not required. "
+        "If any condition is missing, borderline or conflicting, call watch for the focused symbol. "
+        "If a position or pending order exists, manage it before the research hypothesis: do not "
+        "open another position, hold while the range thesis remains valid, and close only when the "
+        "range thesis breaks. Return exactly one tool call. Position size, stop and target are set "
+        "by deterministic risk controls. Never invent symbols, position ids or order ids."
+    )
+
+
 def _v2_market_ready(payload: dict[str, Any], profile: AgentProfile) -> bool:
     required_fields = ("ema20", "ema50", "ema_slope_pct", "macd", "rsi14")
     symbols = payload.get("symbols", {})
@@ -486,7 +612,10 @@ def action_tools(
     candidate_symbols: set[str] | frozenset[str] | None = None,
     position_symbols: set[str] | frozenset[str] | None = None,
     allow_open: bool = True,
+    open_side: str | None = None,
 ) -> list[dict[str, Any]]:
+    if open_side not in {None, "long", "short"}:
+        raise ValueError(f"unsupported open side: {open_side}")
     candidate_values = _normalized_symbols(candidate_symbols)
     managed_values = _normalized_symbols(
         None
@@ -511,7 +640,7 @@ def action_tools(
             ["symbol", "side"],
         ),
     ]
-    if allow_open:
+    if allow_open and open_side != "short":
         tools.append(
             _tool(
                 "open_long",
@@ -527,7 +656,7 @@ def action_tools(
                 ["symbol", "leverage"],
             )
         )
-    if allow_open and not profile.long_only:
+    if allow_open and not profile.long_only and open_side != "long":
         tools.append(
             _tool(
                 "open_short",

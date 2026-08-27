@@ -16,13 +16,18 @@ from alpha_backtest_lab.vergex.compact_prompt import VergexCompactPromptBuilder
 from alpha_backtest_lab.vergex.llm import (
     VERGEX_LLM_STRATEGY_V1,
     VERGEX_LLM_STRATEGY_V2,
+    VERGEX_LLM_STRATEGY_V3,
     VergexLlmConfig,
     VergexLlmPolicy,
     _v2_market_ready,
     action_tools,
     compact_system_prompt,
 )
-from alpha_backtest_lab.vergex.models import VergexSnapshot, VergexSymbolSnapshot
+from alpha_backtest_lab.vergex.models import (
+    VergexDecisionFocus,
+    VergexSnapshot,
+    VergexSymbolSnapshot,
+)
 from alpha_backtest_lab.vergex.profiles import (
     AI500_PROFILE,
     HIGHOI_PROFILE,
@@ -104,6 +109,118 @@ class VergexLlmTest(unittest.TestCase):
         self.assertIn("instead of emitting one watch call for every symbol", prompt_text)
         with self.assertRaisesRegex(ValueError, "not defined"):
             compact_system_prompt(STATIC_PROFILE, VERGEX_LLM_STRATEGY_V2)
+
+        focused = compact_system_prompt(STATIC_PROFILE, VERGEX_LLM_STRATEGY_V3)
+        self.assertIn("`research_focus`", focused)
+        self.assertIn("only its proposed", focused)
+        self.assertIn("Do not rank another symbol", focused)
+        with self.assertRaisesRegex(ValueError, "not defined"):
+            compact_system_prompt(AI500_PROFILE, VERGEX_LLM_STRATEGY_V3)
+
+    def test_static_v3_requires_and_applies_exact_current_focus(self):
+        snapshot = static_market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=STATIC_PROFILE.decision_delay_minutes,
+            decision_timeframe=STATIC_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        account = PortfolioAccount().snapshot(snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1",
+            api_key="secret",
+            model="deepseek-v4-flash:cloud",
+            thinking_mode="disabled",
+        )
+        config = VergexLlmConfig(
+            strategy_version=VERGEX_LLM_STRATEGY_V3,
+            range_lookback=24,
+        )
+        with self.assertRaisesRegex(ValueError, "requires Static candidate focus"):
+            VergexLlmPolicy(STATIC_PROFILE, provider, config=config)
+
+        focus = VergexDecisionFocus(
+            request_id=snapshot.request_id,
+            market_time=snapshot.market_time,
+            symbol="ETHUSDT",
+            side="long",
+            evidence=("aligned_edge_3of3", "candle_reversal", "rsi_turn"),
+            edge_depth=0.1,
+            source_version="static-range-candidate-probe-v2",
+        )
+        policy = VergexLlmPolicy(
+            STATIC_PROFILE,
+            provider,
+            config=config,
+            max_provider_calls=1,
+            focus_resolver=lambda _market_time: focus,
+        )
+        with patch(
+            "alpha_backtest_lab.nofx.llm.requests.post",
+            return_value=Response("watch", {"symbol": "ETHUSDT"}),
+        ) as post:
+            actions = policy.decide(snapshot, account, market)
+
+        self.assertEqual("watch", actions[0].name)
+        request_json = post.call_args.kwargs["json"]
+        user_prompt = request_json["messages"][-1]["content"]
+        self.assertIn('"research_focus"', user_prompt)
+        self.assertIn('"side":"long"', user_prompt)
+        self.assertIn('"symbol":"ETHUSDT"', user_prompt)
+        self.assertNotIn("BTCUSDT", user_prompt)
+        functions = {
+            tool["function"]["name"]: tool["function"]
+            for tool in request_json["tools"]
+        }
+        self.assertEqual(
+            {"watch", "hold", "open_long", "close_position"}, set(functions)
+        )
+        self.assertEqual(
+            ["ETHUSDT"],
+            functions["watch"]["parameters"]["properties"]["symbol"]["enum"],
+        )
+        self.assertEqual(1, policy.stats()["focused_decisions"])
+        self.assertEqual("ETHUSDT", policy.stats()["decision_samples"][0]["focus_symbol"])
+        self.assertEqual(
+            "static-range-candidate-probe-v2",
+            policy.config()["research_focus_source_version"],
+        )
+
+    def test_static_v3_rejects_stale_focus_without_provider_call(self):
+        snapshot = static_market_snapshot()
+        market = RollingMarketState(
+            decision_delay_minutes=STATIC_PROFILE.decision_delay_minutes,
+            decision_timeframe=STATIC_PROFILE.decision_timeframe,
+        )
+        market.observe(snapshot, snapshot.market_time)
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        stale = VergexDecisionFocus(
+            request_id=snapshot.request_id + 1,
+            market_time=snapshot.market_time,
+            symbol="ETHUSDT",
+            side="long",
+            evidence=(),
+            edge_depth=0,
+            source_version="static-range-candidate-probe-v2",
+        )
+        policy = VergexLlmPolicy(
+            STATIC_PROFILE,
+            provider,
+            config=VergexLlmConfig(
+                strategy_version=VERGEX_LLM_STRATEGY_V3,
+                range_lookback=24,
+            ),
+            focus_resolver=lambda _market_time: stale,
+        )
+        with patch("alpha_backtest_lab.nofx.llm.requests.post") as post:
+            actions = policy.decide(
+                snapshot, PortfolioAccount().snapshot(snapshot.market_time), market
+            )
+
+        self.assertEqual((), actions)
+        self.assertFalse(post.called)
+        self.assertEqual(1, policy.stats()["invalid_responses"])
 
     def test_policy_config_records_strategy_and_prompt_versions(self):
         provider = OllamaCloudProvider(
@@ -251,6 +368,15 @@ class VergexLlmTest(unittest.TestCase):
 
         names = {tool["function"]["name"] for tool in tools}
         self.assertEqual({"watch", "hold", "close_position"}, names)
+
+        short_tools = action_tools(
+            STATIC_PROFILE,
+            candidate_symbols={"ETHUSDT"},
+            open_side="short",
+        )
+        short_names = {tool["function"]["name"] for tool in short_tools}
+        self.assertIn("open_short", short_names)
+        self.assertNotIn("open_long", short_names)
 
     def test_compact_prompt_uses_simulated_account_and_completed_market(self):
         snapshot = parse_vergex_prompt(request(prompt()))

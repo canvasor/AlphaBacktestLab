@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from alpha_backtest_lab.market import Candle
 from alpha_backtest_lab.nofx.indicators import BarFeatures
+from alpha_backtest_lab.vergex.llm import VERGEX_LLM_STRATEGY_V3
 from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
@@ -183,6 +184,33 @@ class VergexLlmBacktestTest(unittest.TestCase):
                     ]
                 )
 
+        focused = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--research-development-only",
+                "--research-static-candidates-v2",
+                "--llm-strategy-version",
+                VERGEX_LLM_STRATEGY_V3,
+            ]
+        )
+        _validate_args(focused)
+        missing_focus = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--research-development-only",
+                "--llm-strategy-version",
+                VERGEX_LLM_STRATEGY_V3,
+            ]
+        )
+        with self.assertRaisesRegex(SystemExit, "candidate v2"):
+            _validate_args(missing_focus)
+
     def test_static_candidate_probe_relaxes_only_diagnostic_entry_evidence(self):
         frozen = StaticRangeStrategyConfig(
             range_edge_fraction=0.2,
@@ -230,7 +258,13 @@ class VergexLlmBacktestTest(unittest.TestCase):
 
         self.assertEqual([2, 3], [sample.request_id for sample in selector.samples])
         self.assertTrue(selector(start + timedelta(minutes=4)))
+        focus = selector.focus_at(start + timedelta(minutes=4))
+        self.assertIsNotNone(focus)
+        self.assertEqual(2, focus.request_id)
+        self.assertEqual("SOLUSDT", focus.symbol)
+        self.assertEqual("static-range-candidate-probe-v1", focus.source_version)
         self.assertFalse(selector(start + timedelta(minutes=4)))
+        self.assertIsNone(selector.focus_at(start + timedelta(minutes=1)))
         self.assertTrue(selector(start + timedelta(minutes=14)))
         report = selector.report()
         self.assertEqual(2, report["selected_decisions"])
