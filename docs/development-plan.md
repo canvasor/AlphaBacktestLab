@@ -245,3 +245,29 @@ Static v2 的市场探针已经把 4,641 个决策 bar 收窄到 77 个，但 7 
 最多运行 7 次新 provider 调用。只有 7/7 响应有效、7/7 `finish_reason=stop`、focus
 symbol 对齐 100%、最大估算 prompt 少于 10,000 tokens 且至少产生 1 次合理开仓，
 才允许进入 30-50 次开发区扩大验证。没有开仓则停止 v3，不读取 frozen OOS。
+
+### 2026-08-27 Static 候选聚焦 LLM v3 小批结果
+
+零调用预检在干净提交 `a73d711` 上精确复现 v2 基线：扫描 15,817 条请求、4,641
+个决策 bar，仍得到 77 个候选 bar 和相同 7 个 request ID；报告
+`reports/vergex/static-focus-v3-preflight.json` 的 SHA256 为
+`afcc4d100dcf5af005757fd6b690684214a478ac15a674e02d231ec5bd0a4649`，provider
+预算及实际调用均为 0。
+
+随后同一提交上的 logout-safe 小批作业完成 7 次新调用。报告
+`reports/vergex/static-focus-v3-novel-7.json` 的 SHA256 为
+`ab0d290affd061502a03145c3fef5022b580dbee87097993f96fa397bfc47671`；cache 的
+SHA256 为 `54d81b1139bfe57a3bd7368a666f2cbbc6061c71cdae15663c1a17b8aa4a1ebb`。
+
+- 模型身份为 `deepseek-v4-flash:cloud`，thinking disabled；7/7 响应有效、7/7
+  `finish_reason=stop`、错误 0，7/7 action symbol 与 focus symbol 对齐。
+- 动作为 `open_long` 2、`open_short` 1、`watch` 4。一个 SOLUSDC 开仓因确定性
+  风险预算被拒；BNBUSDT 多单和 BNBUSDC 空单实际成交并分别止损、止盈。
+- 2 笔成交净收益 38.3597，收益率 0.3836%，PF 3.1527，最大回撤 0.3231%，2 倍
+  成本压力收益率 0.2345%；该结果仅是开发期诊断，样本数不足以支持部署。
+- 平均估算 prompt 3,677 tokens，最大 3,752；实际输入 14,609、输出 4,082、总计
+  18,691 tokens。相较 v2 同 7 个时点的 48,079 tokens，总 token 下降 61.1%。
+
+小批 gate 全部通过，因此允许进入 30-50 个开发样本的扩大验证。扩大验证仍不得
+读取 frozen OOS；若有效率低于 98%、focus 对齐不是 100%、交易样本不足，或收益、
+PF、回撤、2 倍成本任一失败，则保持研究模式并停止 Static v3。
