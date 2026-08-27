@@ -271,3 +271,10 @@ SHA256 为 `54d81b1139bfe57a3bd7368a666f2cbbc6061c71cdae15663c1a17b8aa4a1ebb`。
 小批 gate 全部通过，因此允许进入 30-50 个开发样本的扩大验证。扩大验证仍不得
 读取 frozen OOS；若有效率低于 98%、focus 对齐不是 100%、交易样本不足，或收益、
 PF、回撤、2 倍成本任一失败，则保持研究模式并停止 Static v3。
+
+初次以 50 个时间层预检时，77 个候选 bar 因时间聚集仅覆盖 16 层，不满足 30-50
+样本 gate，因此没有发起 provider 调用。扩大验证改用独立参数
+`--research-static-candidates-v2-expansion`：它只允许 Static v3、development-only
+和 30-50 个决策，将完整候选序列按 market time 排序后取等距候选分位中点。该方法
+不看未来收益、不放宽 probe v2 条件，也不改变原分层 selector；仍需先做零调用预检
+冻结实际 request ID，再按该数量设置真实调用硬上限。

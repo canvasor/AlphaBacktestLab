@@ -22,6 +22,12 @@ STATIC_CANDIDATE_PROBE_VERSIONS = (
     STATIC_CANDIDATE_PROBE_V1_VERSION,
     STATIC_CANDIDATE_PROBE_V2_VERSION,
 )
+STATIC_CANDIDATE_SELECTION_STRATIFIED = "time-stratified"
+STATIC_CANDIDATE_SELECTION_EXPANSION = "candidate-quantile-expansion"
+STATIC_CANDIDATE_SELECTION_MODES = (
+    STATIC_CANDIDATE_SELECTION_STRATIFIED,
+    STATIC_CANDIDATE_SELECTION_EXPANSION,
+)
 
 
 @dataclass(frozen=True)
@@ -46,14 +52,23 @@ class StaticCandidateDecisionSelector:
         probe_config: StaticRangeStrategyConfig,
         source_scan: dict[str, int],
         probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
+        selection_mode: str = STATIC_CANDIDATE_SELECTION_STRATIFIED,
     ) -> None:
         if probe_version not in STATIC_CANDIDATE_PROBE_VERSIONS:
             raise ValueError(f"unsupported Static candidate probe: {probe_version}")
+        if selection_mode not in STATIC_CANDIDATE_SELECTION_MODES:
+            raise ValueError(f"unsupported Static candidate selection: {selection_mode}")
+        if (
+            selection_mode == STATIC_CANDIDATE_SELECTION_EXPANSION
+            and probe_version != STATIC_CANDIDATE_PROBE_V2_VERSION
+        ):
+            raise ValueError("Static candidate expansion requires probe v2")
         self.samples = samples
         self.requested_decisions = requested_decisions
         self.probe_config = probe_config
         self.source_scan = source_scan
         self.probe_version = probe_version
+        self.selection_mode = selection_mode
         self._selected_times = {sample.market_time for sample in samples}
         self._samples_by_time = {sample.market_time: sample for sample in samples}
         if len(self._samples_by_time) != len(samples):
@@ -73,6 +88,7 @@ class StaticCandidateDecisionSelector:
         strategy_config: StaticRangeStrategyConfig,
         max_bars_per_series: int,
         probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
+        selection_mode: str = STATIC_CANDIDATE_SELECTION_STRATIFIED,
     ) -> "StaticCandidateDecisionSelector":
         if profile.agent_name != "static":
             raise ValueError("Static candidate sampling requires the static profile")
@@ -136,6 +152,7 @@ class StaticCandidateDecisionSelector:
             probe_config=probe_config,
             source_scan=counters,
             probe_version=probe_version,
+            selection_mode=selection_mode,
         )
         return selector
 
@@ -150,11 +167,46 @@ class StaticCandidateDecisionSelector:
         probe_config: StaticRangeStrategyConfig | None = None,
         source_scan: dict[str, int] | Counter[str] | None = None,
         probe_version: str = STATIC_CANDIDATE_PROBE_V1_VERSION,
+        selection_mode: str = STATIC_CANDIDATE_SELECTION_STRATIFIED,
     ) -> "StaticCandidateDecisionSelector":
         start_at = datetime.fromisoformat(start)
         end_at = datetime.fromisoformat(end)
         if sample_count < 1 or end_at <= start_at:
             raise ValueError("candidate sampling requires a positive window and sample count")
+        if selection_mode not in STATIC_CANDIDATE_SELECTION_MODES:
+            raise ValueError(f"unsupported Static candidate selection: {selection_mode}")
+        if selection_mode == STATIC_CANDIDATE_SELECTION_EXPANSION:
+            eligible = sorted(
+                (
+                    candidate
+                    for candidate in candidates
+                    if start_at <= candidate.market_time < end_at
+                ),
+                key=lambda candidate: (
+                    candidate.market_time,
+                    candidate.request_id,
+                    candidate.symbol,
+                ),
+            )
+            selected_count = min(sample_count, len(eligible))
+            samples = tuple(
+                replace(
+                    eligible[((2 * index + 1) * len(eligible)) // (2 * selected_count)],
+                    stratum=index,
+                )
+                for index in range(selected_count)
+            )
+            return cls(
+                samples,
+                requested_decisions=sample_count,
+                probe_config=probe_config or StaticRangeStrategyConfig(),
+                source_scan={
+                    str(key): int(value) for key, value in (source_scan or {}).items()
+                },
+                probe_version=probe_version,
+                selection_mode=selection_mode,
+            )
+
         step = (end_at - start_at) / sample_count
         selected: list[
             tuple[tuple[float | int | str, ...], StaticCandidateSample] | None
@@ -182,6 +234,7 @@ class StaticCandidateDecisionSelector:
             probe_config=probe_config or StaticRangeStrategyConfig(),
             source_scan={str(key): int(value) for key, value in (source_scan or {}).items()},
             probe_version=probe_version,
+            selection_mode=selection_mode,
         )
 
     def __call__(self, market_time: datetime) -> bool:
@@ -208,20 +261,29 @@ class StaticCandidateDecisionSelector:
 
     def report(self) -> dict[str, object]:
         v2 = self.probe_version == STATIC_CANDIDATE_PROBE_V2_VERSION
+        expansion = self.selection_mode == STATIC_CANDIDATE_SELECTION_EXPANSION
         return {
             "mode": (
-                "static_candidate_v2_stratified_development"
+                "static_candidate_v2_quantile_expansion_development"
+                if expansion
+                else "static_candidate_v2_stratified_development"
                 if v2
                 else "static_candidate_stratified_development"
             ),
             "probe_version": self.probe_version,
             "probe_scope": "market_only_no_account_or_orders",
             "selection": (
-                "strongest_candidate_per_stratum_then_midpoint_tiebreak"
+                "candidate_order_quantile_midpoints"
+                if expansion
+                else "strongest_candidate_per_stratum_then_midpoint_tiebreak"
                 if v2
                 else "closest_candidate_to_each_development_stratum_midpoint"
             ),
-            "selection_lookahead": "development_stratum_only; research_only",
+            "selection_lookahead": (
+                "complete_development_candidate_set; research_only"
+                if expansion
+                else "development_stratum_only; research_only"
+            ),
             "requested_decisions": self.requested_decisions,
             "selected_decisions": len(self.samples),
             "empty_strata": self.requested_decisions - len(self.samples),

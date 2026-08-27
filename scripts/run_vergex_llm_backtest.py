@@ -46,6 +46,8 @@ from alpha_backtest_lab.vergex.llm import (
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.sampling import (
+    STATIC_CANDIDATE_SELECTION_EXPANSION,
+    STATIC_CANDIDATE_SELECTION_STRATIFIED,
     STATIC_CANDIDATE_PROBE_V1_VERSION,
     STATIC_CANDIDATE_PROBE_V2_VERSION,
     StaticCandidateDecisionSelector,
@@ -118,6 +120,14 @@ def build_parser() -> argparse.ArgumentParser:
             "range candidates with EMA regime and reversal confirmations."
         ),
     )
+    sampling.add_argument(
+        "--research-static-candidates-v2-expansion",
+        action="store_true",
+        help=(
+            "Within development-only Static v3 research, select up to 50 evenly spaced "
+            "quantiles from the complete prompt-aligned candidate sequence."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int, default=10)
     parser.add_argument("--max-provider-calls", type=int, default=10)
@@ -173,12 +183,17 @@ def main() -> int:
     )
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     account = account_config(profile, strategy)
-    if args.research_static_candidates or args.research_static_candidates_v2:
+    if (
+        args.research_static_candidates
+        or args.research_static_candidates_v2
+        or args.research_static_candidates_v2_expansion
+    ):
         if not isinstance(strategy, StaticRangeStrategyConfig):
             raise SystemExit("Static candidate sampling requires the static strategy")
         probe_version = (
             STATIC_CANDIDATE_PROBE_V2_VERSION
             if args.research_static_candidates_v2
+            or args.research_static_candidates_v2_expansion
             else STATIC_CANDIDATE_PROBE_V1_VERSION
         )
         decision_selector = StaticCandidateDecisionSelector.from_requests(
@@ -195,6 +210,11 @@ def main() -> int:
             strategy_config=strategy,
             max_bars_per_series=args.max_bars_per_series,
             probe_version=probe_version,
+            selection_mode=(
+                STATIC_CANDIDATE_SELECTION_EXPANSION
+                if args.research_static_candidates_v2_expansion
+                else STATIC_CANDIDATE_SELECTION_STRATIFIED
+            ),
         )
     elif args.research_stratified:
         decision_selector = TimeStratifiedDecisionSelector.from_window(
@@ -615,7 +635,9 @@ def _validate_args(args: argparse.Namespace) -> None:
     if args.max_cache_mib <= 0:
         raise SystemExit("--max-cache-mib must be positive")
     candidate_sampling = (
-        args.research_static_candidates or args.research_static_candidates_v2
+        args.research_static_candidates
+        or args.research_static_candidates_v2
+        or args.research_static_candidates_v2_expansion
     )
     if (args.research_stratified or candidate_sampling) and not args.research_development_only:
         raise SystemExit(
@@ -623,10 +645,20 @@ def _validate_args(args: argparse.Namespace) -> None:
         )
     if candidate_sampling and args.agent != "static":
         raise SystemExit("Static candidate sampling requires --agent static")
+    if args.research_static_candidates_v2_expansion and not (
+        args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3
+        and 30 <= args.max_decisions <= 50
+    ):
+        raise SystemExit(
+            "Static candidate expansion requires LLM strategy v3 and 30-50 decisions"
+        )
     if args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3 and not (
         args.agent == "static"
         and args.research_development_only
-        and args.research_static_candidates_v2
+        and (
+            args.research_static_candidates_v2
+            or args.research_static_candidates_v2_expansion
+        )
     ):
         raise SystemExit(
             f"{VERGEX_LLM_STRATEGY_V3} requires development-only Static candidate v2 sampling"

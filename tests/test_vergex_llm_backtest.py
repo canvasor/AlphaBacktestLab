@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from alpha_backtest_lab.market import Candle
 from alpha_backtest_lab.nofx.indicators import BarFeatures
 from alpha_backtest_lab.vergex.llm import VERGEX_LLM_STRATEGY_V3
+from alpha_backtest_lab.vergex.sampling import STATIC_CANDIDATE_SELECTION_EXPANSION
 from alpha_backtest_lab.vergex.gates import (
     evaluate_candidate_gate,
     single_candidate_selection,
@@ -211,6 +212,25 @@ class VergexLlmBacktestTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "candidate v2"):
             _validate_args(missing_focus)
 
+        expansion = build_parser().parse_args(
+            [
+                "--agent",
+                "static",
+                "--walkforward-report",
+                "static.json",
+                "--research-development-only",
+                "--research-static-candidates-v2-expansion",
+                "--llm-strategy-version",
+                VERGEX_LLM_STRATEGY_V3,
+                "--max-decisions",
+                "50",
+            ]
+        )
+        _validate_args(expansion)
+        expansion.llm_strategy_version = "vergex-llm-strategy-v1"
+        with self.assertRaisesRegex(SystemExit, "requires LLM strategy v3"):
+            _validate_args(expansion)
+
     def test_static_candidate_probe_relaxes_only_diagnostic_entry_evidence(self):
         frozen = StaticRangeStrategyConfig(
             range_edge_fraction=0.2,
@@ -288,6 +308,7 @@ class VergexLlmBacktestTest(unittest.TestCase):
         self.assertEqual(
             "static_candidate_v2_stratified_development", v2_report["mode"]
         )
+
         self.assertEqual(
             [12, 24, 48],
             v2_report["probe_parameters"]["range_edge_lookbacks_hours"],
@@ -329,6 +350,45 @@ class VergexLlmBacktestTest(unittest.TestCase):
             "strongest_candidate_per_stratum_then_midpoint_tiebreak",
             quality_selector.report()["selection"],
         )
+
+    def test_static_candidate_expansion_uses_candidate_order_quantiles(self):
+        start = datetime(2026, 5, 1, tzinfo=UTC)
+        candidates = tuple(
+            StaticCandidateSample(
+                -1,
+                index + 1,
+                start + timedelta(minutes=index),
+                "ETHUSDT",
+                "long",
+            )
+            for index in range(6)
+        )
+        selector = StaticCandidateDecisionSelector.from_candidates(
+            candidates,
+            start=start.isoformat(),
+            end=(start + timedelta(minutes=10)).isoformat(),
+            sample_count=4,
+            probe_version=STATIC_CANDIDATE_PROBE_V2_VERSION,
+            selection_mode=STATIC_CANDIDATE_SELECTION_EXPANSION,
+        )
+
+        self.assertEqual([1, 3, 4, 6], [sample.request_id for sample in selector.samples])
+        self.assertEqual([0, 1, 2, 3], [sample.stratum for sample in selector.samples])
+        report = selector.report()
+        self.assertEqual(4, report["selected_decisions"])
+        self.assertEqual(0, report["empty_strata"])
+        self.assertEqual(
+            "static_candidate_v2_quantile_expansion_development", report["mode"]
+        )
+        self.assertEqual("candidate_order_quantile_midpoints", report["selection"])
+        with self.assertRaisesRegex(ValueError, "requires probe v2"):
+            StaticCandidateDecisionSelector.from_candidates(
+                candidates,
+                start=start.isoformat(),
+                end=(start + timedelta(minutes=10)).isoformat(),
+                sample_count=4,
+                selection_mode=STATIC_CANDIDATE_SELECTION_EXPANSION,
+            )
 
     def test_static_candidate_v2_requires_aligned_edges_without_range_break(self):
         start = datetime(2026, 5, 1, tzinfo=UTC)
