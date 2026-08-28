@@ -1,5 +1,9 @@
 # Vergex 新增代理开发与回测记录
 
+> 阶段状态（2026-08-28）：新增代理的首轮开发已经结束。当前研究已收敛到
+> `ai500` LLM 与 `hugeincrease` 代码策略，`Nexus`、`highoi`、`static` 暂停。
+> 最新选择、质量风险和复现命令以 `docs/vergex-focus-candidates.md` 为准。
+
 ## 范围与顺序
 
 本阶段按 `hugeincrease`、`highoi`、`static` 的顺序逐项开发。每个代理独立完成数据审计、版本和切分冻结、代码策略 walk-forward、LLM 分阶段回测、同窗口比较及独立提交后，才进入下一项。现有 `ai500` 和 `Nexus` 的 profile、策略与冻结报告不得被新增代理的默认分支覆盖。
@@ -48,8 +52,8 @@ OOS 消融显示 `without_range` 与完整策略结果一致，而 `without_tren
 
 机器可读比较文件为 `reports/vergex/hugeincrease-code-llm-comparison-development-800.json`。原始报告位于 `reports/vergex/`，报告目录按仓库规则不纳入 Git。
 
-## HighOI 下一阶段
+## 已归档的后续顺序
 
-HighOI 从独立数据审计开始，不复用 HugeIncrease 的默认策略。先冻结 HighOI 的 system prompt 版本和 74 日 split，再从其 prompt 可见字段定义策略；如果 prompt 只表达“高 OI 候选池”而没有数值 OI/变化率，则候选存在只能作为上游筛选，不得伪造数值信号。完成代码 walk-forward 后，LLM 仍按 10、累计 40、扩大开发样本三阶段执行，并与代码使用相同窗口比较。
+以下内容是当时的执行顺序，不再是当前待办：HighOI 从独立数据审计开始，不复用 HugeIncrease 的默认策略。先冻结 HighOI 的 system prompt 版本和 74 日 split，再从其 prompt 可见字段定义策略；如果 prompt 只表达“高 OI 候选池”而没有数值 OI/变化率，则候选存在只能作为上游筛选，不得伪造数值信号。完成代码 walk-forward 后，LLM 仍按 10、累计 40、扩大开发样本三阶段执行，并与代码使用相同窗口比较。
 
-HighOI 完成并独立提交后才进入 Static。任何代理的 prompt 数据 gate、交易数、收益、PF、双倍成本或最大回撤未通过时，只保留研究结果，不启动前向模拟账户。
+HighOI 完成并独立提交后才进入 Static。该顺序已执行完毕，两者现均暂停。任何代理的 prompt 数据 gate、交易数、收益、PF、双倍成本或最大回撤未通过时，只保留研究结果，不启动前向模拟账户。
