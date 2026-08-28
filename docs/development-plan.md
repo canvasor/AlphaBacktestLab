@@ -306,3 +306,32 @@ cache 的 SHA256 为 `40ca12657d37c6741daeddf9b520ffadc30ef97b21bf85f478a0df6b81
 因此 Static v3 扩大验证失败并停止：不读取 frozen OOS，不进入持续模拟盘，也不根据
 本次开发收益继续调 prompt 或候选阈值。v3 代码与报告作为研究证据保留；若以后重开，
 应先设计跨时间簇的独立样本和重复一致性 gate，而不是继续消耗额度扩大同类候选。
+
+### 2026-08-28 GLM 5.3 Flash 同样本对比
+
+`.env` 切换到 `glm-5.3-flash:cloud` 后，新增
+`--research-model-comparison` 作为显式隔离授权。该参数只允许 development-only
+Static v3 candidate v2 研究；报告仍记录生产 `model_identity_gate.passed=false`，
+staged 和 forward 的 DeepSeek 限制没有放宽。
+
+第一轮复用与 DeepSeek 完全相同的 7 个 request ID，输出上限 4,096。报告
+`reports/vergex/static-focus-v3-glm53-novel-7.json` 的 SHA256 为
+`96542c3410d4257a9e4f62d8ab1048072f1d700cbb9413dbef48b847b14cd21d`；结果仅
+1/7 有效，5 次 `finish_reason=length`，另 1 次 `stop` 缺少有效 telemetry。截断响应
+均把约 11-13k 字符推理写入普通 content，说明 Ollama `think:false` 没有阻止该模型
+长篇输出；总 token 为 36,399，未产生交易。
+
+为排除单纯输出上限不足，又以 8,192 上限续跑同一 7 样本。最终报告
+`reports/vergex/static-focus-v3-glm53-output8192-7.json` 的 SHA256 为
+`008a48328c9b333ca9b7096d55bf2ba6244647a652e2f82fa95f501f645e0e49`；cache 的
+SHA256 为 `5050899bec39becde6d68b02047b36baa4ae67b547620994e5a0d71ca8986a24`。
+
+- 6/7 有效，仍有 1 次耗尽 8,192 completion tokens 后截断，未达到 98% gate。
+- 总 token 51,946，是 DeepSeek 同 7 样本 18,691 的 2.78 倍；单次 completion 为
+  2,710-8,192 tokens，显著高于现有预算目标。
+- 有效动作为 `open_long` 2、`watch` 4；两笔成交全部止损，收益率 -0.3467%，PF 0，
+  2 倍成本压力收益率 -0.4962%。小样本收益仅作兼容性诊断，不作模型能力排名。
+
+因此 `glm-5.3-flash:cloud` 在当前 Ollama native tools 协议和 Static v3 prompt 下不
+进入 50 样本扩大验证，也不允许用于 forward。若以后继续评估，应先开发该模型专用
+的短输出/tool-only 适配并通过 schema 与 token gate，不能只继续提高输出上限。
