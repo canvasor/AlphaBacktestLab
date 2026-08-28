@@ -278,3 +278,31 @@ PF、回撤、2 倍成本任一失败，则保持研究模式并停止 Static v3
 和 30-50 个决策，将完整候选序列按 market time 排序后取等距候选分位中点。该方法
 不看未来收益、不放宽 probe v2 条件，也不改变原分层 selector；仍需先做零调用预检
 冻结实际 request ID，再按该数量设置真实调用硬上限。
+
+### 2026-08-27 Static 候选聚焦 LLM v3 扩大结果
+
+量化扩大预检在干净提交 `7cdfbfe` 上从相同 77 个候选 bar 中选出 50 个唯一 market
+time，覆盖 6 个 symbol、23 个 long 和 27 个 short；provider 调用为 0。预检报告
+`reports/vergex/static-focus-v3-quantile-50-preflight.json` 的 SHA256 为
+`e91120443bbc2a8875c394a102e5569f25a960253ead2d1843fad0ec0ec270e5`。
+
+同一提交上的 logout-safe 扩大作业随后完成 50 次新调用。报告
+`reports/vergex/static-focus-v3-quantile-50.json` 的 SHA256 为
+`ae552486331b58da0e3905495f216f846f4a36ddab5ecbc2c98ec7b7b8a09d8a`；50 条响应
+cache 的 SHA256 为 `40ca12657d37c6741daeddf9b520ffadc30ef97b21bf85f478a0df6b8114f6df`。
+
+- 模型为 `deepseek-v4-flash:cloud`、thinking disabled；50/50 响应有效，50/50
+  `finish_reason=stop`，provider 错误 0，action symbol 与 focus symbol 50/50 对齐。
+- 动作为 `watch` 40、`hold` 3、`open_long` 3、`open_short` 4；最终成交 6 笔，另有
+  1 个 SOLUSDC 开仓因确定性风险预算被拒。胜率 33.33%，仅 2 笔盈利。
+- 净收益 -9.1637，收益率 -0.0916%，PF 0.9236，最大回撤 0.7598%；2 倍成本压力
+  收益率 -0.5418%。正收益、PF、2 倍成本和最少交易数 gate 均失败。
+- 平均估算 prompt 3,665 tokens，最大 3,754；实际输入 104,498、输出 24,298、
+  总计 128,796 tokens，均在预算内。
+- 两批 cache 有一个完全相同的 prompt key，对应 request `14181`。7 样本批次返回
+  `open_long`，50 样本批次返回 `watch`，说明该 Ollama Cloud 模型即使 temperature=0
+  仍不能假定逐请求确定性；后续 LLM 策略 gate 必须增加重复调用一致性统计。
+
+因此 Static v3 扩大验证失败并停止：不读取 frozen OOS，不进入持续模拟盘，也不根据
+本次开发收益继续调 prompt 或候选阈值。v3 代码与报告作为研究证据保留；若以后重开，
+应先设计跨时间簇的独立样本和重复一致性 gate，而不是继续消耗额度扩大同类候选。
