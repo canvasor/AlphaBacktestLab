@@ -95,6 +95,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Results are always research-only and cannot pass deployment gate."
         ),
     )
+    parser.add_argument(
+        "--research-model-comparison",
+        action="store_true",
+        help=(
+            "Allow a non-production Ollama model only for isolated development-only "
+            "Static v3 comparison. The production model identity gate remains failed."
+        ),
+    )
     sampling = parser.add_mutually_exclusive_group()
     sampling.add_argument(
         "--research-stratified",
@@ -262,13 +270,24 @@ def main() -> int:
         thinking_mode=args.llm_thinking_mode,
     )
     model_gate = _model_identity_gate(provider.model)
-    if not model_gate["passed"]:
+    research_model_comparison = {
+        "enabled": bool(args.research_model_comparison),
+        "production_model_gate_passed": bool(model_gate["passed"]),
+        "deployment_eligible": False,
+        "mode": (
+            "isolated_development_comparison"
+            if args.research_model_comparison
+            else None
+        ),
+    }
+    if not model_gate["passed"] and not args.research_model_comparison:
         cache.close()
         raise SystemExit(str(model_gate["reason"]))
     if args.preflight:
         summary = {
             "provider": provider.config_summary(),
             "model_identity_gate": model_gate,
+            "research_model_comparison": research_model_comparison,
             "agent": args.agent,
             "walkforward_report": args.walkforward_report,
             "window": window,
@@ -382,6 +401,7 @@ def main() -> int:
             "provider": provider.name,
             "model": provider.model,
             "model_identity_gate": model_gate,
+            "research_model_comparison": research_model_comparison,
             "llm_thinking_mode": args.llm_thinking_mode,
             "llm_strategy_version": args.llm_strategy_version,
             "max_output_tokens": args.max_output_tokens,
@@ -645,6 +665,18 @@ def _validate_args(args: argparse.Namespace) -> None:
         )
     if candidate_sampling and args.agent != "static":
         raise SystemExit("Static candidate sampling requires --agent static")
+    if args.research_model_comparison and not (
+        args.agent == "static"
+        and args.research_development_only
+        and args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3
+        and (
+            args.research_static_candidates_v2
+            or args.research_static_candidates_v2_expansion
+        )
+    ):
+        raise SystemExit(
+            "model comparison requires development-only Static candidate v2 strategy v3"
+        )
     if args.research_static_candidates_v2_expansion and not (
         args.llm_strategy_version == VERGEX_LLM_STRATEGY_V3
         and 30 <= args.max_decisions <= 50

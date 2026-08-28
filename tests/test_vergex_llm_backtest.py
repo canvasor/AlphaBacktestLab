@@ -198,6 +198,8 @@ class VergexLlmBacktestTest(unittest.TestCase):
             ]
         )
         _validate_args(focused)
+        focused.research_model_comparison = True
+        _validate_args(focused)
         missing_focus = build_parser().parse_args(
             [
                 "--agent",
@@ -210,6 +212,9 @@ class VergexLlmBacktestTest(unittest.TestCase):
             ]
         )
         with self.assertRaisesRegex(SystemExit, "candidate v2"):
+            _validate_args(missing_focus)
+        missing_focus.research_model_comparison = True
+        with self.assertRaisesRegex(SystemExit, "model comparison requires"):
             _validate_args(missing_focus)
 
         expansion = build_parser().parse_args(
@@ -562,6 +567,7 @@ class VergexLlmBacktestTest(unittest.TestCase):
     def test_model_gate_allows_only_deepseek_v4_flash_family(self):
         self.assertTrue(_model_identity_gate("deepseek-v4-flash:cloud")["passed"])
         self.assertTrue(_model_identity_gate("deepseek-v4-flash")["passed"])
+        self.assertFalse(_model_identity_gate("glm-5.3-flash:cloud")["passed"])
         self.assertFalse(_model_identity_gate("claude-opus-4.6")["passed"])
 
     def test_selection_counts_missing_llm_responses_as_invalid(self):
