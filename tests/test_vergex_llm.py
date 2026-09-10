@@ -14,6 +14,7 @@ from alpha_backtest_lab.vergex.account import PortfolioAccount, PortfolioConfig
 from alpha_backtest_lab.vergex.actions import parse_action_response
 from alpha_backtest_lab.vergex.compact_prompt import VergexCompactPromptBuilder
 from alpha_backtest_lab.vergex.llm import (
+    VERGEX_LLM_PROTOCOL_V2,
     VERGEX_LLM_STRATEGY_V1,
     VERGEX_LLM_STRATEGY_V2,
     VERGEX_LLM_STRATEGY_V3,
@@ -249,6 +250,34 @@ class VergexLlmTest(unittest.TestCase):
         restored.load_state_dict(policy.state_dict())
 
         self.assertEqual(policy.state_dict(), restored.state_dict())
+
+    def test_v2_tool_protocol_preserves_frozen_ai500_config(self):
+        provider = OllamaCloudProvider(
+            api_base="https://ollama.com/v1", api_key="secret", model="model"
+        )
+        policy = VergexLlmPolicy(
+            AI500_PROFILE,
+            provider,
+            config=VergexLlmConfig(
+                strategy_version=VERGEX_LLM_STRATEGY_V2,
+                tool_protocol_version=VERGEX_LLM_PROTOCOL_V2,
+            ),
+        )
+
+        self.assertEqual(
+            {
+                "prompt_version": "vergex-compact-v1",
+                "strategy_version": "vergex-llm-strategy-v2",
+                "no_call_warmup": True,
+                "tool_protocol_version": "vergex-llm-tools-v2",
+                "atr_stop_multiple": 1.0,
+                "reward_risk": 2.0,
+                "risk_fraction": 0.005,
+                "risk_sizing_buffer": 0.95,
+                "max_notional_fraction": 0.5,
+            },
+            policy.config(),
+        )
 
     def test_v2_readiness_requires_complete_features_for_one_eligible_symbol(self):
         fields = {

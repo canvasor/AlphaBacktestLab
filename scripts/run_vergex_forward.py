@@ -30,6 +30,7 @@ from alpha_backtest_lab.vergex.frozen import (
     load_frozen_walkforward_report,
 )
 from alpha_backtest_lab.vergex.llm import (
+    VERGEX_LLM_PROTOCOL_VERSIONS,
     VERGEX_LLM_STRATEGY_V2,
     VergexLlmConfig,
     VergexLlmPolicy,
@@ -125,6 +126,9 @@ def main() -> int:
         risk_fraction=strategy.risk_fraction,
         risk_sizing_buffer=strategy.risk_sizing_buffer,
         max_notional_fraction=strategy.max_notional_fraction,
+        tool_protocol_version=candidate["run"]["llm_config"][
+            "tool_protocol_version"
+        ],
     )
     policies = {
         "code": VergexCodePolicy(profile, ai500_config=strategy),
@@ -294,6 +298,7 @@ def _load_candidate(path: Path, *, agent: str) -> dict[str, Any]:
         selection.get("market_data_policy") if isinstance(selection, dict) else None
     )
     model_gate = run.get("model_identity_gate") if isinstance(run, dict) else None
+    llm_config = run.get("llm_config") if isinstance(run, dict) else None
     if (
         report.get("schema_version") != 1
         or not isinstance(run, dict)
@@ -319,6 +324,9 @@ def _load_candidate(path: Path, *, agent: str) -> dict[str, Any]:
         or not isinstance(model_gate, dict)
         or model_gate.get("passed") is not True
         or run.get("provider") != "ollama-cloud"
+        or not isinstance(llm_config, dict)
+        or llm_config.get("tool_protocol_version")
+        not in VERGEX_LLM_PROTOCOL_VERSIONS
     ):
         raise SystemExit("candidate report is not an approved frozen v2 development result")
     return report

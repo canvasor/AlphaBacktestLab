@@ -35,7 +35,12 @@ from .models import AgentProfile, VergexDecisionFocus, VergexSnapshot
 from .profiles import STATIC_AUTHORIZED_SYMBOLS
 
 
+VERGEX_LLM_PROTOCOL_V2 = "vergex-llm-tools-v2"
 VERGEX_LLM_PROTOCOL_VERSION = "vergex-llm-tools-v3"
+VERGEX_LLM_PROTOCOL_VERSIONS = (
+    VERGEX_LLM_PROTOCOL_V2,
+    VERGEX_LLM_PROTOCOL_VERSION,
+)
 VERGEX_LLM_STRATEGY_V1 = "vergex-llm-strategy-v1"
 VERGEX_LLM_STRATEGY_V2 = "vergex-llm-strategy-v2"
 VERGEX_LLM_STRATEGY_V3 = "vergex-llm-strategy-v3"
@@ -58,10 +63,20 @@ class VergexLlmConfig:
     max_notional_fraction: float = 0.5
     range_lookback: int | None = None
     max_actions_per_decision: int = 3
+    tool_protocol_version: str = VERGEX_LLM_PROTOCOL_VERSION
 
     def __post_init__(self) -> None:
         if self.strategy_version not in VERGEX_LLM_STRATEGY_VERSIONS:
             raise ValueError(f"unsupported Vergex LLM strategy: {self.strategy_version}")
+        if self.tool_protocol_version not in VERGEX_LLM_PROTOCOL_VERSIONS:
+            raise ValueError(
+                f"unsupported Vergex LLM tool protocol: {self.tool_protocol_version}"
+            )
+        if (
+            self.strategy_version == VERGEX_LLM_STRATEGY_V3
+            and self.tool_protocol_version != VERGEX_LLM_PROTOCOL_VERSION
+        ):
+            raise ValueError("Vergex LLM strategy v3 requires tool protocol v3")
         if self.range_lookback is not None and self.range_lookback < 12:
             raise ValueError("range_lookback must be at least 12")
 
@@ -146,14 +161,17 @@ class VergexLlmPolicy:
                 candidate_symbols = set(snapshot.symbols) - set(snapshot.excluded_symbols)
                 if self.profile.agent_name == "static":
                     candidate_symbols &= STATIC_AUTHORIZED_SYMBOLS
-            position_symbols = {position.symbol for position in account.positions}
-            tools = action_tools(
-                self.profile,
-                candidate_symbols=candidate_symbols,
-                position_symbols=position_symbols,
-                allow_open=not account.positions and not account.pending_orders,
-                open_side=focus.side if focus is not None else None,
-            )
+            if self.config_value.tool_protocol_version == VERGEX_LLM_PROTOCOL_V2:
+                tools = action_tools(self.profile)
+            else:
+                position_symbols = {position.symbol for position in account.positions}
+                tools = action_tools(
+                    self.profile,
+                    candidate_symbols=candidate_symbols,
+                    position_symbols=position_symbols,
+                    allow_open=not account.positions and not account.pending_orders,
+                    open_side=focus.side if focus is not None else None,
+                )
             estimated = self.prompt_builder.estimate_tokens(system_prompt, user_prompt, tools)
             self._counters["estimated_prompt_tokens_total"] += estimated
             self._counters["prompt_chars_total"] += len(system_prompt) + len(user_prompt)
@@ -170,7 +188,7 @@ class VergexLlmPolicy:
             )
             prompt_hash = hashlib.sha256(
                 (
-                    f"{VERGEX_LLM_PROTOCOL_VERSION}\0{system_prompt}\0"
+                    f"{self.config_value.tool_protocol_version}\0{system_prompt}\0"
                     f"{user_prompt}\0{raw_request}"
                 ).encode("utf-8")
             ).hexdigest()
@@ -313,29 +331,37 @@ class VergexLlmPolicy:
         return focus
 
     def config(self) -> dict[str, Any]:
-        return {
+        result = {
             "prompt_version": COMPACT_PROMPT_VERSION,
             "strategy_version": self.config_value.strategy_version,
             "no_call_warmup": self.config_value.strategy_version
             == VERGEX_LLM_STRATEGY_V2,
-            "research_focus_version": (
-                STATIC_FOCUS_PAYLOAD_VERSION
-                if self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V3
-                else None
-            ),
-            "research_focus_source_version": (
-                STATIC_FOCUS_REQUIRED_SOURCE_VERSION
-                if self.config_value.strategy_version == VERGEX_LLM_STRATEGY_V3
-                else None
-            ),
-            "tool_protocol_version": VERGEX_LLM_PROTOCOL_VERSION,
+            "tool_protocol_version": self.config_value.tool_protocol_version,
             "atr_stop_multiple": self.config_value.atr_stop_multiple,
             "reward_risk": self.config_value.reward_risk,
             "risk_fraction": self.config_value.risk_fraction,
             "risk_sizing_buffer": self.config_value.risk_sizing_buffer,
             "max_notional_fraction": self.config_value.max_notional_fraction,
-            "range_lookback": self.config_value.range_lookback,
         }
+        if self.config_value.tool_protocol_version == VERGEX_LLM_PROTOCOL_VERSION:
+            result.update(
+                {
+                    "research_focus_version": (
+                        STATIC_FOCUS_PAYLOAD_VERSION
+                        if self.config_value.strategy_version
+                        == VERGEX_LLM_STRATEGY_V3
+                        else None
+                    ),
+                    "research_focus_source_version": (
+                        STATIC_FOCUS_REQUIRED_SOURCE_VERSION
+                        if self.config_value.strategy_version
+                        == VERGEX_LLM_STRATEGY_V3
+                        else None
+                    ),
+                    "range_lookback": self.config_value.range_lookback,
+                }
+            )
+        return result
 
     def state_dict(self) -> dict[str, Any]:
         return {

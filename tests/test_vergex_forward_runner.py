@@ -12,6 +12,7 @@ from pathlib import Path
 from alpha_backtest_lab.nofx.llm import OllamaCloudProvider
 from alpha_backtest_lab.vergex.account import PortfolioConfig
 from alpha_backtest_lab.vergex.llm import (
+    VERGEX_LLM_PROTOCOL_V2,
     VERGEX_LLM_STRATEGY_V2,
     VergexLlmConfig,
     VergexLlmPolicy,
@@ -96,7 +97,10 @@ def llm_policy() -> VergexLlmPolicy:
     return VergexLlmPolicy(
         AI500_PROFILE,
         provider,
-        config=VergexLlmConfig(strategy_version=VERGEX_LLM_STRATEGY_V2),
+        config=VergexLlmConfig(
+            strategy_version=VERGEX_LLM_STRATEGY_V2,
+            tool_protocol_version=VERGEX_LLM_PROTOCOL_V2,
+        ),
         max_estimated_prompt_tokens=15_000,
     )
 
