@@ -72,7 +72,7 @@ def start_job(name: str, script_name: str, log_dir: Path, values: list[str]) -> 
         raise SystemExit(f"Vergex research job already running: name={name} pid={existing}")
     paths["pid"].unlink(missing_ok=True)
     script = SCRIPTS[script_name]
-    command = [sys.executable, str(script), *values]
+    command = ["nice", "-n", "10", sys.executable, str(script), *values]
     output = _argument_value(values, "--output")
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     with paths["log"].open("ab", buffering=0) as log_file:

@@ -14,6 +14,7 @@ from .account import PortfolioAccount, PortfolioConfig, PortfolioSnapshot
 from .actions import VergexAction, VergexActionError, validate_action_context
 from .models import AgentProfile, VergexSnapshot
 from .parser import VergexPromptError, parse_vergex_prompt
+from .price_quality import LEGACY, PRICE_QUALITY_V1, PriceQualityState
 
 
 class CounterfactualPolicy(Protocol):
@@ -67,7 +68,11 @@ def run_vergex_counterfactual(
     max_decisions: int | None = None,
     decision_selector: Callable[[datetime], bool] | None = None,
     drain_after_decision_limit: bool = False,
+    price_quality_policy: str = LEGACY,
 ) -> VergexCounterfactualResult:
+    if price_quality_policy not in {LEGACY, PRICE_QUALITY_V1}:
+        raise ValueError("unsupported price quality policy")
+    quality = PriceQualityState() if price_quality_policy == PRICE_QUALITY_V1 else None
     if not policies:
         raise ValueError("at least one policy is required")
     if (system_prompt_sha256 is None) == (allowed_system_prompt_sha256 is None):
@@ -92,9 +97,15 @@ def run_vergex_counterfactual(
         decision_delay_minutes=profile.decision_delay_minutes,
         decision_timeframe=profile.decision_timeframe,
     )
+    execution_timeframes = {config.execution_timeframe for config in account_configs.values()}
+    if quality and len(execution_timeframes) != 1:
+        raise ValueError("price-quality-v1 requires a shared execution timeframe")
+    execution_timeframe = next(iter(execution_timeframes))
     accounts = {name: PortfolioAccount(account_configs[name]) for name in policies}
     counters: Counter[str] = Counter()
     errors: list[dict[str, object]] = []
+    parse_error_counts: Counter[str] = Counter()
+    source_exhausted = False
     version_stats: dict[str, dict[str, Any]] = {}
     timeline = hashlib.sha256()
     first_request_id: int | None = None
@@ -126,6 +137,7 @@ def run_vergex_counterfactual(
             snapshot = parse_vergex_prompt(request)
         except VergexPromptError as exc:
             counters["parse_errors"] += 1
+            parse_error_counts[exc.code] += 1
             version_record["parse_errors"] += 1
             if len(errors) < 50:
                 errors.append({"request_id": request.id, "code": exc.code, "error": str(exc)})
@@ -134,6 +146,7 @@ def run_vergex_counterfactual(
             counters["version_skipped"] += 1
             continue
         counters["requests_parsed"] += 1
+        counters["price_warning_symbols"] += sum(bool(s.metadata.get("price_warning")) for s in snapshot.symbols.values())
         version_record["requests_accepted"] += 1
         version_record["first_market_at"] = (
             version_record["first_market_at"] or snapshot.market_time.isoformat()
@@ -153,12 +166,16 @@ def run_vergex_counterfactual(
         )
         update = market.observe(snapshot, snapshot.market_time)
         counters["completed_bars_observed"] += len(update.completed_bars)
+        marks = quality.observe(snapshot, update, execution_timeframe) if quality else update.mark_prices
         for account in accounts.values():
             account.advance(
                 completed_bars=update.completed_bars,
-                mark_prices=update.mark_prices,
+                mark_prices=marks,
+                preserve_price_chronology=quality is not None,
                 as_of=snapshot.market_time,
             )
+        if quality:
+            snapshot = quality.apply_after_history(snapshot, accounts)
         if not update.decision_due:
             counters["no_new_decision_bar"] += 1
             continue
@@ -187,6 +204,9 @@ def run_vergex_counterfactual(
                 account_snapshot,
             )
             for sequence, action in enumerate(actions):
+                if action.name in {"open_long", "open_short", "add_position"} and action.symbol in snapshot.excluded_symbols:
+                    counters["action_rejected_excluded_symbol"] += 1
+                    continue
                 try:
                     validate_action_context(
                         action,
@@ -212,12 +232,17 @@ def run_vergex_counterfactual(
                     if market_snapshot
                     else 0.0,
                 )
+    else:
+        source_exhausted = True
     if last_market_time is not None:
         for account in accounts.values():
             account.finalize(last_market_time)
     data_stats = {
         **dict(counters),
         "errors": errors,
+        "parse_error_counts": dict(sorted(parse_error_counts.items())),
+        "price_quality": quality.report() if quality else {"version": LEGACY},
+        "source_exhausted": source_exhausted,
         "first_request_id": first_request_id,
         "last_request_id": last_request_id,
         "first_market_at": first_market_time.isoformat() if first_market_time else None,

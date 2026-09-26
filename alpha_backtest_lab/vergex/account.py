@@ -200,6 +200,7 @@ class PortfolioAccount:
         completed_bars: Iterable[Candle],
         mark_prices: dict[str, float],
         as_of: datetime,
+        preserve_price_chronology: bool = False,
     ) -> PortfolioSnapshot:
         bars = sorted(
             (bar for bar in completed_bars if bar.timeframe == self.config.execution_timeframe),
@@ -211,8 +212,9 @@ class PortfolioAccount:
             if position is not None and bar.timestamp >= position.opened_at:
                 position.bars_held += 1
                 self._process_protection(position, bar)
-            self._last_prices[bar.symbol] = bar.close
-            self._last_market_at[bar.symbol] = bar.close_time
+            if not preserve_price_chronology or bar.close_time >= self._last_market_at.get(bar.symbol, bar.close_time):
+                self._last_prices[bar.symbol] = bar.close
+                self._last_market_at[bar.symbol] = bar.close_time
         for symbol, price in mark_prices.items():
             if math.isfinite(price) and price > 0:
                 self._last_prices[symbol] = price

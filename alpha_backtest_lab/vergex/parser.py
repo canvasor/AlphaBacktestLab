@@ -33,7 +33,10 @@ _SIGNAL_SOURCES_RE = re.compile(r"(?mi)^\*\*Signal Sources\*\*:\s*(.+?)\s*$")
 _SIGNAL_FLOW_RE = re.compile(
     r"\bFlow\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*([KMB]?)\b", re.IGNORECASE
 )
-_CURRENT_PRICE_RE = re.compile(r"(?mi)^-\s*Current Price:\s*([-+0-9.eE]+)\s*$")
+_CURRENT_PRICE_RE = re.compile(
+    r"(?mi)^-[ \t]*Current Price:[ \t]*([-+0-9.eE]+)"
+    r"(?:[ \t]+(WARNING:[^\n]*))?[ \t]*$"
+)
 _MIN_ORDER_RE = re.compile(
     r"(?mi)^\*\*Min Order Size\*\*:\s*([-+0-9.eE]+)\s+USDT"
     r"(?:\s*\(([-+0-9.eE]+)\s+coins\))?\s*$"
@@ -101,6 +104,7 @@ def parse_vergex_prompt(request: CapturedRequest) -> VergexSnapshot:
     strategy_text = request.system_prompt.split("## Risk Management Rules", 1)[0]
     normalized_strategy = "\n".join(line.strip() for line in strategy_text.splitlines() if line.strip())
     excluded = _parse_excluded_symbols(text)
+    excluded.update(symbol for symbol, value in symbols.items() if value.metadata.get("price_warning"))
     return VergexSnapshot(
         request_id=request.id,
         captured_at=request.created_at,
@@ -141,7 +145,17 @@ def _parse_symbol(
     signal_match = _SIGNAL_SOURCES_RE.search(section)
     signal_sources = signal_match.group(1).strip() if signal_match else None
     signal_flow = _signal_flow_value(signal_sources)
-    current_price = _required_float_match(_CURRENT_PRICE_RE, section, "missing_current_price")
+    overview = section.split("####", 1)[0]
+    if re.search(
+        r"(?mi)^-[ \t]*Current Price:[^\n]*\(note: not a live price[^\n]*source kline_close_fallback",
+        overview,
+    ):
+        raise VergexPromptError("stale_price_fallback", f"{symbol} overview uses non-live kline close")
+    price_match = _CURRENT_PRICE_RE.search(overview)
+    if price_match is None:
+        raise VergexPromptError("missing_current_price", f"{symbol} missing overview price")
+    current_price = _strict_float(price_match.group(1), "invalid_market_value")
+    price_warning = price_match.group(2)
     min_order_match = _MIN_ORDER_RE.search(section)
     min_notional = _strict_float(min_order_match.group(1), "invalid_min_order") if min_order_match else None
     min_quantity = (
@@ -207,6 +221,7 @@ def _parse_symbol(
         funding_rate=funding_rate,
         timeframes=timeframes,
         metadata={
+            **({"price_warning": price_warning} if price_warning else {}),
             "ohlc_rounding_repairs": rounding_repairs,
             "signal_sources": signal_sources,
             "signal_flow_usd": signal_flow,

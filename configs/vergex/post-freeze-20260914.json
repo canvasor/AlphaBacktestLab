@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "research_only": true,
+  "review": "2026-08-28 system prompt change expands Chinese output requirement only; strategy and risk text unchanged. Overview WARNING prices exclude new/add exposure. Historical reports remain untouched.",
+  "agents": {
+    "hugeincrease": {
+      "frozen_at": "2026-08-28T00:00:00+00:00",
+      "walkforward_sha256": "08d46da816495750be3ac19959d3a6c56a223c1cb3237c0b6edfd45dbbbc41b7",
+      "versions": [
+        "2380cf7452bef938010358c9d648fd4c7a40acb8549a3effc1488214f72b9356",
+        "b0ab52f4d8a6b9b3607abb2206bb1ace8cd43c7948b1587b8be361b1123633c9"
+      ]
+    },
+    "ai500": {
+      "frozen_at": "2026-08-21T14:10:04+00:00",
+      "walkforward_sha256": "ffbd82f275588fb77e22e3e6fcbdf6c2c854e57ebd78ed541718693b7c9dcc0f",
+      "versions": [
+        "a52b7da1922c00c8b4366015a02a23d22433eb3f91ae79e3f61085f00b96808f",
+        "e42ddb460a27a4971cc7faed3556a7db5cc3cfcff1ce05e8f6def8dfa62af186"
+      ],
+      "candidate_report": "reports/vergex/ai500-llm-v2-development.json",
+      "candidate_sha256": "8b997ea06af1ab1a6782286634dc120d5c25feff23f094d1c20bc46e77ae9585"
+    }
+  }
+}

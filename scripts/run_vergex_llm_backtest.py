@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator, TypeVar
@@ -53,6 +53,9 @@ from alpha_backtest_lab.vergex.sampling import (
     StaticCandidateDecisionSelector,
 )
 from alpha_backtest_lab.vergex.source import VergexRequestSource
+from alpha_backtest_lab.vergex.postfreeze import (
+    add_postfreeze_arguments, resolve_postfreeze, validate_llm_candidate, postfreeze_data_gate, frozen_llm_run,
+)
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
     HighOiStrategyConfig,
@@ -77,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("ai500", "Nexus", "hugeincrease", "highoi", "static"),
     )
     parser.add_argument("--walkforward-report", required=True)
+    add_postfreeze_arguments(parser)
     parser.add_argument("--external-audit")
     research = parser.add_mutually_exclusive_group()
     research.add_argument(
@@ -150,6 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--include-equity-curve", action="store_true")
     parser.add_argument("--output")
+    parser.add_argument("--comparison-code-report")
+    parser.add_argument("--comparison-output")
     return parser
 
 
@@ -165,11 +171,18 @@ def main() -> int:
     except FrozenReportError as exc:
         raise SystemExit(str(exc)) from exc
     profile = get_agent_profile(args.agent)
-    window = _resolve_window(
+    window = resolve_postfreeze(args, frozen) or _resolve_window(
         frozen,
         research_full_history=args.research_full_history,
         research_development_only=args.research_development_only,
     )
+    replay_versions = window.get("versions", frozen["versions"])
+    expected_requests = (
+        int(source.range_coverage(start=window["start"], end=window["end"])["request_count"])
+        if window["kind"] == "post_freeze_research" else None
+    )
+    if window["kind"] == "post_freeze_research" and args.agent != "ai500":
+        raise SystemExit("HugeIncrease LLM is paused; post-freeze LLM supports AI500 only")
     external_audit = (
         _load_external_audit(
             Path(args.external_audit),
@@ -205,7 +218,7 @@ def main() -> int:
             start=str(window["start"]),
             end=str(window["end"]),
             sample_count=args.max_decisions,
-            allowed_system_prompt_sha256=tuple(frozen["versions"]),
+            allowed_system_prompt_sha256=tuple(replay_versions),
             profile=profile,
             strategy_config=strategy,
             max_bars_per_series=args.max_bars_per_series,
@@ -247,6 +260,8 @@ def main() -> int:
             else None
         ),
     )
+    if window["kind"] == "post_freeze_research":
+        llm_config = replace(llm_config, tool_protocol_version=frozen_llm_run(window)["llm_config"]["tool_protocol_version"])
     cache_path = Path(args.cache)
     _enforce_cache_limit(cache_path, args.max_cache_mib)
     cache = ReplayCache(cache_path)
@@ -265,6 +280,10 @@ def main() -> int:
     if not model_gate["passed"]:
         cache.close()
         raise SystemExit(str(model_gate["reason"]))
+    if window["kind"] == "post_freeze_research":
+        candidate_policy = VergexLlmPolicy(profile, provider, config=llm_config, max_provider_calls=args.max_provider_calls)
+        validate_llm_candidate(args, window, account=account, strategy=strategy,
+                               policy=candidate_policy, model=provider.model)
     if args.preflight:
         summary = {
             "provider": provider.config_summary(),
@@ -337,7 +356,7 @@ def main() -> int:
             profile=profile,
             policies=policies,
             account_config=account,
-            allowed_system_prompt_sha256=tuple(frozen["versions"]),
+            allowed_system_prompt_sha256=tuple(replay_versions),
             max_bars_per_series=args.max_bars_per_series,
             max_decisions=args.max_decisions,
             decision_selector=decision_selector,
@@ -349,10 +368,15 @@ def main() -> int:
     body = result.to_dict(args.include_equity_curve)
     prompt_data_gate = _prompt_data_gate_for_window(
         body["data"],
-        frozen_versions=tuple(frozen["versions"]),
+        frozen_versions=tuple(replay_versions),
         frozen_gate=frozen["data_gate"],
         deployment_eligible=bool(window["deployment_eligible"]),
     )
+    if expected_requests is not None:
+        prompt_data_gate = postfreeze_data_gate(
+            prompt_data_gate, body["data"], versions=replay_versions,
+            expected_requests=expected_requests, policies=body["policies"],
+        )
     gate = evaluate_candidate_gate(
         candidate="llm",
         account=body["accounts"]["llm"],
@@ -417,6 +441,12 @@ def main() -> int:
     if args.output:
         write_json_artifact(args.output, report)
     print(rendered)
+    if args.comparison_code_report:
+        from scripts.compare_vergex_reports import compare_reports
+        code = json.loads(Path(args.comparison_code_report).read_text())
+        comparison = compare_reports(code, report, code_report=args.comparison_code_report, llm_report=args.output)
+        write_json_artifact(args.comparison_output, comparison)
+        print(f"comparison output: {args.comparison_output}", flush=True)
     return 0
 
 
@@ -626,6 +656,10 @@ def _require_ollama_config() -> None:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if bool(getattr(args, "comparison_code_report", None)) != bool(getattr(args, "comparison_output", None)):
+        raise SystemExit("comparison requires both code report and output")
+    if getattr(args, "comparison_output", None) and (Path(args.comparison_output).exists() or Path(args.comparison_output).resolve() in {Path(p).resolve() for p in (args.output, args.comparison_code_report, args.db, args.cache) if p}):
+        raise SystemExit("comparison output must be a new independent path")
     if args.max_decisions < 1 or args.max_provider_calls < 0:
         raise SystemExit("decision count must be positive and provider budget cannot be negative")
     if args.max_estimated_prompt_tokens < 1 or args.max_output_tokens < 1:

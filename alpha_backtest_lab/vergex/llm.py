@@ -428,6 +428,8 @@ class VergexLlmPolicy:
         self.provider.network_calls = network_calls
 
     def _record_error(self, snapshot: VergexSnapshot, exc: Exception) -> None:
+        code = exc.code if isinstance(exc, VergexActionError) else type(exc).__name__
+        self._counters[f"error_code_{code}"] += 1
         if len(self._errors) < 20:
             self._errors.append(
                 {

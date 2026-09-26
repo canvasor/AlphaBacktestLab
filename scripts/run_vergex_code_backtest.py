@@ -27,6 +27,10 @@ from alpha_backtest_lab.vergex.gates import (
 )
 from alpha_backtest_lab.vergex.profiles import get_agent_profile
 from alpha_backtest_lab.vergex.source import VergexRequestSource
+from alpha_backtest_lab.vergex.price_quality import LEGACY, PRICE_QUALITY_V1
+from alpha_backtest_lab.vergex.postfreeze import (
+    add_postfreeze_arguments, resolve_postfreeze, validate_llm_candidate, postfreeze_data_gate,
+)
 from alpha_backtest_lab.vergex.strategy import (
     Ai500StrategyConfig,
     HighOiStrategyConfig,
@@ -51,11 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("ai500", "Nexus", "hugeincrease", "highoi", "static"),
     )
     parser.add_argument("--walkforward-report", required=True)
+    add_postfreeze_arguments(parser)
     parser.add_argument(
         "--research-development-only",
         action="store_true",
         help="Replay only development_start through development_end and remain research-only.",
     )
+    parser.add_argument("--price-quality-policy", choices=(LEGACY, PRICE_QUALITY_V1), default=LEGACY)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-decisions", type=int)
     parser.add_argument("--max-bars-per-series", type=int, default=512)
@@ -79,14 +85,22 @@ def main() -> int:
     profile = get_agent_profile(args.agent)
     strategy = _strategy_config(args.agent, frozen["final_config"]["parameters"])
     portfolio = account_config(profile, strategy)
-    window = _resolve_window(
+    window = resolve_postfreeze(args, frozen) or _resolve_window(
         frozen, research_development_only=args.research_development_only
+    )
+    if args.price_quality_policy != LEGACY and (window["kind"] != "post_freeze_research" or args.agent not in {"ai500", "hugeincrease"}):
+        raise SystemExit("price-quality-v1 requires focused post-freeze research")
+    replay_versions = window.get("versions", frozen["versions"])
+    expected_requests = (
+        int(source.range_coverage(start=window["start"], end=window["end"])["request_count"])
+        if window["kind"] == "post_freeze_research" else None
     )
     if args.preflight:
         print(
             json.dumps(
                 {
                     "mode": "code",
+                    "price_quality_policy": args.price_quality_policy,
                     "agent": args.agent,
                     "walkforward_report": args.walkforward_report,
                     "window": window,
@@ -118,17 +132,23 @@ def main() -> int:
         profile=profile,
         policies={"code": policy},
         account_config=portfolio,
-        allowed_system_prompt_sha256=tuple(frozen["versions"]),
+        allowed_system_prompt_sha256=tuple(replay_versions),
         max_bars_per_series=args.max_bars_per_series,
         max_decisions=args.max_decisions,
+        price_quality_policy=args.price_quality_policy,
     )
     body = result.to_dict(args.include_equity_curve)
     prompt_data_gate = _prompt_data_gate_for_window(
         body["data"],
-        frozen_versions=tuple(frozen["versions"]),
+        frozen_versions=tuple(replay_versions),
         frozen_gate=frozen["data_gate"],
         deployment_eligible=bool(window["deployment_eligible"]),
     )
+    if expected_requests is not None:
+        prompt_data_gate = postfreeze_data_gate(
+            prompt_data_gate, body["data"], versions=replay_versions,
+            expected_requests=expected_requests, policies=body["policies"],
+        )
     gate = evaluate_candidate_gate(
         candidate="code",
         account=body["accounts"]["code"],
@@ -141,6 +161,7 @@ def main() -> int:
         "schema_version": 1,
         "run": {
             "engine": "vergex_code_counterfactual_v1",
+            "price_quality_policy": args.price_quality_policy,
             "git_commit": _git_commit(),
             "git_dirty": _git_dirty(),
             "agent": args.agent,

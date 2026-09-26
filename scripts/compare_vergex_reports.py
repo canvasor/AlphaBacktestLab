@@ -72,8 +72,12 @@ def compare_reports(
 ) -> dict[str, Any]:
     code_run = _validate_candidate_report(code, candidate="code")
     llm_run = _validate_candidate_report(llm, candidate="llm")
+    if code_run.get("price_quality_policy", "legacy") != llm_run.get("price_quality_policy", "legacy"):
+        raise ComparisonError("code and LLM use different price quality execution contracts")
     identity_fields = (
         "agent",
+        "window",
+        "observed_database_metadata_sha256",
         "database_metadata_sha256",
         "oos_start",
         "oos_end",
@@ -89,6 +93,8 @@ def compare_reports(
         raise ComparisonError(
             "code and LLM reports are not comparable: " + ", ".join(mismatched)
         )
+    if code.get("system_prompt_sha256_allowlist") != llm.get("system_prompt_sha256_allowlist"):
+        raise ComparisonError("code and LLM reports have different replay allowlists")
     if code.get("timeline_sha256") != llm.get("timeline_sha256"):
         raise ComparisonError("code and LLM reports have different request timelines")
     code_data = code.get("data")
@@ -132,6 +138,7 @@ def compare_reports(
             "engine": "vergex_report_comparison_v1",
             "git_commit": _git_commit(),
             "agent": code_run["agent"],
+            "window": code_run.get("window"),
             "database_metadata_sha256": code_run["database_metadata_sha256"],
             "oos_start": code_run["oos_start"],
             "oos_end": code_run["oos_end"],
@@ -171,7 +178,14 @@ def _validate_candidate_report(
     if not isinstance(run, dict) or run.get("mode") != candidate:
         raise ComparisonError(f"{candidate} report is not {candidate}-only")
     expected_engine = f"vergex_{candidate}_counterfactual_v1"
-    if run.get("engine") != expected_engine:
+    accepted_engines = {expected_engine}
+    if run.get("window", {}).get("kind") == "post_freeze_research":
+        accepted_engines.add(f"vergex_{candidate}_research_counterfactual_v1")
+        if run["window"].get("deployment_eligible") is not False:
+            raise ComparisonError("post-freeze report must remain research-only")
+        if report.get("selection", {}).get("deployment_allowed") is not False:
+            raise ComparisonError("post-freeze report cannot allow deployment")
+    if run.get("engine") not in accepted_engines:
         raise ComparisonError(f"unexpected {candidate} report engine")
     accounts = report.get("accounts")
     policies = report.get("policies")

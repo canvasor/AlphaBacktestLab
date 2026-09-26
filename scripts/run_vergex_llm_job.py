@@ -54,7 +54,7 @@ def start_job(name: str, log_dir: Path, backtest_args: list[str]) -> int:
         raise SystemExit(f"Vergex LLM job already running: name={name} pid={existing}")
     paths["pid"].unlink(missing_ok=True)
 
-    command = [sys.executable, str(BACKTEST_SCRIPT), *backtest_args]
+    command = ["nice", "-n", "10", sys.executable, str(BACKTEST_SCRIPT), *backtest_args]
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     with paths["log"].open("ab", buffering=0) as log_file:
         process = subprocess.Popen(
@@ -66,6 +66,9 @@ def start_job(name: str, log_dir: Path, backtest_args: list[str]) -> int:
             start_new_session=True,
             env=env,
         )
+    time.sleep(0.2)
+    if process.poll() is not None:
+        raise SystemExit(f"job exited during launch; inspect log: {paths['log']}")
     paths["pid"].write_text(str(process.pid), encoding="ascii")
     paths["metadata"].write_text(
         json.dumps(
@@ -75,6 +78,8 @@ def start_job(name: str, log_dir: Path, backtest_args: list[str]) -> int:
                 "pid": process.pid,
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "command": command,
+                "output": _argument_value(backtest_args, "--output"),
+                "cache": _argument_value(backtest_args, "--cache"),
                 "log": str(paths["log"]),
             },
             ensure_ascii=True,
@@ -85,6 +90,8 @@ def start_job(name: str, log_dir: Path, backtest_args: list[str]) -> int:
     )
     print(f"started Vergex LLM job name={name} pid={process.pid}")
     print(f"log: {paths['log']}")
+    print(f"output: {_argument_value(backtest_args, '--output')}")
+    print(f"cache: {_argument_value(backtest_args, '--cache')}")
     print(f"status: {sys.executable} {Path(__file__).resolve()} status --name {name}")
     return 0
 
@@ -99,6 +106,9 @@ def show_status(name: str, log_dir: Path) -> int:
     )
     print(f"log: {paths['log']}")
     if paths["metadata"].is_file():
+        metadata = json.loads(paths["metadata"].read_text())
+        print(f"output: {metadata.get('output')}")
+        print(f"cache: {metadata.get('cache')}")
         print(f"metadata: {paths['metadata']}")
     return 0 if running else 1
 
@@ -133,6 +143,20 @@ def _validate_backtest_args(values: list[str]) -> None:
         raise SystemExit(
             "background LLM jobs require explicit arguments: " + ", ".join(missing)
         )
+
+
+    for flag in ("--output", "--cache"):
+        _argument_value(values, flag)
+
+
+def _argument_value(values: list[str], flag: str) -> str:
+    try:
+        value = values[values.index(flag) + 1]
+    except (ValueError, IndexError) as exc:
+        raise SystemExit(f"{flag} requires an explicit value") from exc
+    if value.startswith("--"):
+        raise SystemExit(f"{flag} requires an explicit value")
+    return value
 
 
 def _validate_name(name: str) -> None:
