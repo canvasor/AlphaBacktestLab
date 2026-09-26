@@ -2,6 +2,8 @@
 
 跨 session 接手与当前 Vergex 研究状态：先读 [docs/session-handoff.md](docs/session-handoff.md)。该文档记录最新进度、约束、报告及下一步计划；下文部分功能/路线说明保留历史背景。
 
+导航：[文档索引](docs/README.md) · [脚本说明与运行入口](scripts/README.md)。当前 AI500/HugeIncrease 研究及严格清洗已停止继续推进，代码和证据保留；不自动启动新回测。
+
 AlphaBacktestLab 是一个独立的 AI 交易实验项目，用于平台提示词和行情数据采集、策略回放、回测，以及后续实盘信号生成。当前实现范围刻意收窄：项目提供一个 OpenAI 兼容的 LLM 代理，采集平台请求并返回确定性的安全响应，使常规 `capture` 采集不消耗上游模型 token。
 
 ## 背景

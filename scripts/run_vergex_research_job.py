@@ -15,11 +15,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = {
+    "continuity-export": ROOT / "scripts" / "export_vergex_contiguous.py",
+    "continuity-audit": ROOT / "scripts" / "audit_vergex_contiguous.py",
     "version-manifest": ROOT / "scripts" / "build_vergex_version_manifest.py",
     "walkforward": ROOT / "scripts" / "run_vergex_walkforward.py",
     "code-backtest": ROOT / "scripts" / "run_vergex_code_backtest.py",
 }
 REQUIRED_ARGS = {
+    "continuity-export": ("--audit", "--output"),
+    "continuity-audit": ("--output",),
     "version-manifest": ("--agents", "--output"),
     "walkforward": (
         "--agent",
